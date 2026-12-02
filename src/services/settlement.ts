@@ -6,6 +6,7 @@ import {
   addressFromVersionHash,
   addressHashModeToVersion,
   AddressHashMode,
+  getAddressFromPrivateKey,
   type ClarityValue,
   type StacksTransactionWire,
   type AddressWire,
@@ -315,6 +316,26 @@ export class SettlementService {
     const version = addressHashModeToVersion(hashMode as AddressHashMode, stacksNetwork);
     const addrWire = addressFromVersionHash(version, signer);
     return addressToString(addrWire);
+  }
+
+  /** Stacks address of a sponsored tx's fee payer, or undefined for an unsponsored tx. */
+  private sponsorToAddress(transaction: StacksTransactionWire): string | undefined {
+    if (!("sponsorSpendingCondition" in transaction.auth)) return undefined;
+    const { hashMode, signer } = transaction.auth.sponsorSpendingCondition;
+    const stacksNetwork = this.env.STACKS_NETWORK === "mainnet" ? STACKS_MAINNET : STACKS_TESTNET;
+    const version = addressHashModeToVersion(hashMode as AddressHashMode, stacksNetwork);
+    return addressToString(addressFromVersionHash(version, signer));
+  }
+
+  /** Whether `address` is the relay's own payment-sponsor wallet (PAYMENT_SPONSOR_PRIVATE_KEY). */
+  private isRelaySponsor(address: string | undefined): boolean {
+    const key = this.env.PAYMENT_SPONSOR_PRIVATE_KEY;
+    if (!address || !key) return false;
+    try {
+      return getAddressFromPrivateKey(key, this.env.STACKS_NETWORK === "mainnet" ? "mainnet" : "testnet") === address;
+    } catch {
+      return false;
+    }
   }
 
   /**
@@ -1027,19 +1048,27 @@ export class SettlementService {
               ? notEnoughFundsPayer(transaction, reasonData as Record<string, unknown> | undefined)
               : undefined;
             if (insufficientFundsPayer === "sponsor") {
-              // Warn, not error: /settle also broadcasts txs sponsored by someone else, so this may not
-              // be the relay's wallet. sponsorSigner (hash160) says whose it is.
-              this.logger.warn("Broadcast rejected: sponsor cannot cover the fee (NotEnoughFunds), not retrying", {
-                status: broadcastResponse.status,
-                sponsorSigner: "sponsorSpendingCondition" in transaction.auth
-                  ? transaction.auth.sponsorSpendingCondition.signer
-                  : undefined,
-                details: errorDetails,
-                sponsorNonce: sponsorNonceForLog,
-                expected: reasonData?.expected,
-                actual: reasonData?.actual,
-                nodeUrl: target.baseUrl,
-              });
+              // /settle also broadcasts txs sponsored by someone else, so only an empty relay wallet
+              // is an operator alert; a third-party sponsor being short is just a warning.
+              const sponsorAddress = this.sponsorToAddress(transaction);
+              const relaySponsor = this.isRelaySponsor(sponsorAddress);
+              this.logger[relaySponsor ? "error" : "warn"](
+                relaySponsor
+                  ? "operator_alert_sponsor_short"
+                  : "Broadcast rejected: third-party sponsor cannot cover the fee (NotEnoughFunds), not retrying",
+                {
+                  status: broadcastResponse.status,
+                  error: errorMessage,
+                  details: errorDetails,
+                  clientRejection: matchedReason,
+                  sponsorAddress,
+                  relaySponsor,
+                  sponsorNonce: sponsorNonceForLog,
+                  expected: reasonData?.expected,
+                  actual: reasonData?.actual,
+                  nodeUrl: target.baseUrl,
+                }
+              );
             } else if (matchedReason) {
               this.logger.warn("Broadcast rejected by node (client error), not retrying", {
                 status: broadcastResponse.status,

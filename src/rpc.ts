@@ -186,6 +186,7 @@ export class RelayRPC extends WorkerEntrypoint<Env> {
         code: sent.senderNonceCode ? sent.senderNonceCode
           : sent.nonceConflict && senderFault ? "SENDER_NONCE_CONFLICT"
           : sent.error === "Daily sponsor budget reached" || sponsorShort ? "SPONSOR_EXHAUSTED"
+          : sent.insufficientFundsPayer === "sender" ? "INSUFFICIENT_FUNDS"
           : "BROADCAST_FAILED",
         error: `${sent.error}: ${sent.details}`,
         retryable: sent.retryable || sponsorShort,

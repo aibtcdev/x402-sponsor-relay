@@ -54,6 +54,9 @@ describe("notEnoughFundsPayer", () => {
     });
     const tx = await sponsorTransaction({ transaction: call, sponsorPrivateKey: sponsorKey, fee: 3_000n, sponsorNonce: 0n, network: "testnet" });
     expect(notEnoughFundsPayer(tx, undefined)).toBe("sponsor");
+    expect(notEnoughFundsPayer(tx, { expected: u128Hex(3_000n), actual: u128Hex(10n) })).toBe("sponsor");
+    // A readable expected that is not the fee was not raised by the fee-payer check.
+    expect(notEnoughFundsPayer(tx, { expected: u128Hex(100n), actual: u128Hex(10n) })).toBe("sender");
   });
 
   it("blames the sender on an unsponsored tx", async () => {
