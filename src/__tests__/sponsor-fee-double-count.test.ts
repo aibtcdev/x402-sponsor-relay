@@ -1,23 +1,10 @@
 /**
- * The daily fee total is booked twice for every sponsored payment.
- *
- * `POST /sponsor` charges the fee to the API key's daily spending cap so the
- * cap can enforce a real ceiling. It does so through two calls that each add
- * the same `fee` to `usage.feesPaid` of the same `usage:daily:{keyId}:{date}`
- * record:
- *
- *   src/endpoints/sponsor.ts:357  recordFeeSpent(keyId, fee)   -> feesPaid += fee
- *   src/endpoints/sponsor.ts:375  recordUsage({ ..., fee })     -> feesPaid += fee
- *
- * recordUsage is described there as being "for volume tracking", but its
- * `if (data.fee)` block also adds to feesPaid, so the second call doubles the
- * charge. checkSpendingCap and getRemainingSpendingCap both read that field,
- * so a free-tier key (100 STX/day, TIER_LIMITS.free) is refused at
- * SPENDING_CAP_EXCEEDED after half its real budget, and the dashboard's
- * totalFeesToday / per-key feesPaid report double what the sponsor paid.
+ * Regression guard: a sponsored payment's fee is charged to the API key's daily spending cap
+ * exactly once (#494), and in the same KV write as the request counters and volume, so a stale
+ * read between two writes cannot drop it from the cap.
  */
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { AuthService } from "../services/auth";
 import { MemoryKV } from "./helpers/memory-kv";
 import type { Logger } from "../types";
@@ -32,16 +19,12 @@ const noopLogger: Logger = {
 const KEY_ID = "0f1e2d3c4b5a6978";
 const FEE = 3000n; // µSTX, a SIP-010 transfer at the clamp ceiling
 
-/** What src/endpoints/sponsor.ts does after a successful broadcast. */
+/** What src/endpoints/sponsor.ts records after a successful broadcast. */
 async function bookSponsoredFee(auth: AuthService, fee: bigint): Promise<void> {
-  await auth.recordFeeSpent(KEY_ID, fee);
-  await auth.recordUsage(KEY_ID, {
-    success: true,
-    tokenType: "sBTC",
-    amount: "1000",
-    fee: fee.toString(),
-  });
+  await auth.recordUsage(KEY_ID, { success: true, tokenType: "sBTC", amount: "1000", fee });
 }
+
+const today = () => new Date().toISOString().split("T")[0];
 
 describe("sponsor fee accounting", () => {
   it("books one sponsored payment's fee once", async () => {
@@ -49,17 +32,26 @@ describe("sponsor fee accounting", () => {
 
     await bookSponsoredFee(auth, FEE);
 
-    const date = new Date().toISOString().split("T")[0];
-    const usage = await auth.getUsage(KEY_ID, date);
+    const usage = await auth.getUsage(KEY_ID, today());
+    expect(usage).toMatchObject({ feesPaid: FEE.toString(), requests: 1, success: 1 });
+    expect(usage?.volume.sBTC).toBe("1000");
+  });
 
-    expect(usage?.feesPaid).toBe(FEE.toString());
+  it("books the fee, counters and volume in a single KV write", async () => {
+    const kv = new MemoryKV();
+    const put = vi.spyOn(kv, "put");
+    const auth = new AuthService(kv, noopLogger);
+
+    await bookSponsoredFee(auth, FEE);
+
+    expect(put).toHaveBeenCalledTimes(1);
   });
 
   it("does not halve the free tier's daily cap by double-counting", async () => {
     const auth = new AuthService(new MemoryKV(), noopLogger);
 
     // The free tier's daily fee cap is 100_000_000 µSTX (100 STX). Spend a
-    // quarter of it in two payments and the remaining capacity must be 75%.
+    // quarter of it in two payments and the remaining capacity must be 50%.
     const cap = 100_000_000n;
     await bookSponsoredFee(auth, cap / 4n);
     await bookSponsoredFee(auth, cap / 4n);

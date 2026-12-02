@@ -354,8 +354,6 @@ export class Sponsor extends BaseEndpoint {
       // Falls back to { tokenType: "STX", amount: "0" } on any error.
       const { tokenType: txTokenType, amount: txAmount } = extractTransferDetails(validation.transaction, c.env.STACKS_NETWORK);
 
-      await authService.recordFeeSpent(metadata.keyId, BigInt(fee));
-
       // Record successful transaction in global stats (fire-and-forget, never blocks response)
       c.executionCtx.waitUntil(
         statsService.logTransaction({
@@ -371,12 +369,12 @@ export class Sponsor extends BaseEndpoint {
         }).catch(() => {})
       );
 
-      // Volume tracking only. The fee is booked once, above, by recordFeeSpent;
-      // passing it here as well charged the daily cap twice per payment.
+      // Counters, volume and the fee in one write: the fee is charged to the daily cap exactly once.
       await authService.recordUsage(metadata.keyId, {
         success: true,
         tokenType: txTokenType,
         amount: txAmount,
+        fee: BigInt(fee),
       });
 
       logger.info("Transaction sponsored and broadcast", {
