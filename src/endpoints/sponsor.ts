@@ -370,24 +370,31 @@ export class Sponsor extends BaseEndpoint {
       );
 
       // Counters, volume and the fee in one write: the fee is charged to the daily cap exactly once.
-      // The tx is already broadcast, so a failed write must not turn this into a 500 without a txid;
-      // retry once (KV rejects bursts of writes to one key) before giving up with an error log.
+      // The tx is already broadcast, so a failed write must not turn this into a 500 without a txid
+      // or delay the response. KV rejects bursts of writes to one key, so retry in the background
+      // with backoff, and log an error if the fee still can't be booked.
       const usage = { success: true, tokenType: txTokenType, amount: txAmount, fee: BigInt(fee) };
       try {
         await authService.recordUsage(metadata.keyId, usage);
       } catch (first) {
-        try {
-          await new Promise((r) => setTimeout(r, 1_000));
-          await authService.recordUsage(metadata.keyId, usage);
-        } catch (e) {
+        c.executionCtx.waitUntil((async () => {
+          let last: unknown = first;
+          for (const delayMs of [1_000, 3_000]) {
+            await new Promise((r) => setTimeout(r, delayMs));
+            try {
+              await authService.recordUsage(metadata.keyId, usage);
+              return;
+            } catch (e) {
+              last = e;
+            }
+          }
           logger.error("Failed to record API key usage after broadcast; fee not charged to the daily cap", {
             keyId: metadata.keyId,
             txid,
             fee,
-            error: e instanceof Error ? e.message : String(e),
-            firstError: first instanceof Error ? first.message : String(first),
+            error: last instanceof Error ? last.message : String(last),
           });
-        }
+        })());
       }
 
       logger.info("Transaction sponsored and broadcast", {
