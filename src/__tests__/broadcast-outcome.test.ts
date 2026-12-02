@@ -162,6 +162,13 @@ describe("NotEnoughFunds", () => {
     expect(decision.responsible).toBe("sponsor");
     expect(decision.action).toBe("skip_nonce");
   });
+
+  it("reads stacks-core's 0x-hex u128 expected/actual", () => {
+    const outcome = parseBroadcastOutcome(
+      makeRaw("NotEnoughFunds", 400, { expected: `0x${(3000).toString(16).padStart(32, "0")}`, actual: "0x0a" })
+    );
+    expect(outcome).toMatchObject({ outcome: "insufficient_funds", required: "3000", available: "10" });
+  });
 });
 
 describe("Deserialization", () => {

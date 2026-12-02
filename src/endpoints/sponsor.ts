@@ -16,6 +16,7 @@ import {
 } from "../schemas";
 import { checkAndRecordMalformed, MALFORMED_BLOCK_THRESHOLD } from "../middleware";
 import type { AppContext, SponsorRequest } from "../types";
+import { SPONSOR_SHORT_RETRY_AFTER_S } from "../types";
 import { buildExplorerUrl, extractTransferDetails, stripHexPrefix } from "../utils";
 
 /**
@@ -284,9 +285,13 @@ export class Sponsor extends BaseEndpoint {
       const sent = await sponsorService.sponsorAndBroadcast(validation.transaction, "budget:sponsor");
 
       if (!sent.ok) {
-        const isClientError = sent.responsible === "sender" || sent.clientRejection !== undefined;
+        // NotEnoughFunds on the fee payer means our sponsor wallet is short, not the client.
+        const sponsorShort = sent.insufficientFundsPayer === "sponsor";
+        const isClientError = !sponsorShort && (sent.responsible === "sender" || sent.clientRejection !== undefined);
         c.executionCtx.waitUntil(statsService.recordError(isClientError ? "validation" : "sponsoring").catch(() => {}));
-        c.executionCtx.waitUntil(statsService.logFailure("sponsor", isClientError, undefined, isClientError ? "invalid_transaction" : "broadcast_failure").catch(() => {}));
+        const exhausted = sponsorShort || sent.error === "Daily sponsor budget reached";
+        const failureReason = isClientError ? "invalid_transaction" : exhausted ? "sponsor_exhausted" : "broadcast_failure";
+        c.executionCtx.waitUntil(statsService.logFailure("sponsor", isClientError, undefined, failureReason).catch(() => {}));
 
         if (sent.senderNonceCode === "SENDER_NONCE_DUPLICATE") {
           return this.clientRejectionResponse(c, "ConflictingNonceInMempool", sent.details);
@@ -315,6 +320,16 @@ export class Sponsor extends BaseEndpoint {
         }
         if (sent.tooMuchChaining) {
           return this.clientRejectionResponse(c, "TooMuchChaining", sent.details);
+        }
+        if (sponsorShort) {
+          return this.err(c, {
+            error: "The relay's sponsor wallet cannot cover the fee. Retry later, or send without sponsorship (pay your own fee).",
+            code: "SPONSOR_EXHAUSTED",
+            status: 503,
+            details: sent.details,
+            retryable: true,
+            retryAfter: SPONSOR_SHORT_RETRY_AFTER_S,
+          });
         }
         if (sent.clientRejection) {
           return this.clientRejectionResponse(c, sent.clientRejection, sent.details);

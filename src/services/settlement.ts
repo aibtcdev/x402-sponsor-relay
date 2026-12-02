@@ -6,6 +6,7 @@ import {
   addressFromVersionHash,
   addressHashModeToVersion,
   AddressHashMode,
+  getAddressFromPrivateKey,
   type ClarityValue,
   type StacksTransactionWire,
   type AddressWire,
@@ -27,6 +28,7 @@ import { getHiroBaseUrl, getHiroHeaders, getBroadcastTargets, NONCE_CONFLICT_REA
 import type { BroadcastTarget } from "../utils";
 import { parseBroadcastOutcome, decideBroadcastAction } from "../utils/broadcast-outcome";
 import type { RawBroadcastError } from "../utils/broadcast-outcome";
+import { notEnoughFundsPayer } from "../utils/not-enough-funds";
 import {
   SBTC_CONTRACT_MAINNET,
   SBTC_CONTRACT_NAME,
@@ -314,6 +316,26 @@ export class SettlementService {
     const version = addressHashModeToVersion(hashMode as AddressHashMode, stacksNetwork);
     const addrWire = addressFromVersionHash(version, signer);
     return addressToString(addrWire);
+  }
+
+  /** Stacks address of a sponsored tx's fee payer, or undefined for an unsponsored tx. */
+  private sponsorToAddress(transaction: StacksTransactionWire): string | undefined {
+    if (!("sponsorSpendingCondition" in transaction.auth)) return undefined;
+    const { hashMode, signer } = transaction.auth.sponsorSpendingCondition;
+    const stacksNetwork = this.env.STACKS_NETWORK === "mainnet" ? STACKS_MAINNET : STACKS_TESTNET;
+    const version = addressHashModeToVersion(hashMode as AddressHashMode, stacksNetwork);
+    return addressToString(addressFromVersionHash(version, signer));
+  }
+
+  /** Whether `address` is the relay's own payment-sponsor wallet (PAYMENT_SPONSOR_PRIVATE_KEY). */
+  private isRelaySponsor(address: string | undefined): boolean {
+    const key = this.env.PAYMENT_SPONSOR_PRIVATE_KEY;
+    if (!address || !key) return false;
+    try {
+      return getAddressFromPrivateKey(key, this.env.STACKS_NETWORK === "mainnet" ? "mainnet" : "testnet") === address;
+    } catch {
+      return false;
+    }
   }
 
   /**
@@ -873,7 +895,8 @@ export class SettlementService {
           let errorDetails = responseText.slice(0, 500);
 
           // reason_data from stacks-core: includes is_origin for TooMuchChaining/BadNonce
-          type StacksReasonData = { is_origin?: boolean; principal?: string; expected?: number; actual?: number; message?: string };
+          // NotEnoughFunds/FeeTooLow expected/actual arrive as 0x-hex u128 strings (numbers on older nodes).
+          type StacksReasonData = { is_origin?: boolean; principal?: string; expected?: string | number; actual?: string | number; message?: string };
           let reasonData: StacksReasonData | undefined;
           try {
             const errorJson = JSON.parse(responseText) as {
@@ -1022,7 +1045,32 @@ export class SettlementService {
               };
             }
 
-            if (matchedReason) {
+            const insufficientFundsPayer = matchedReason === "NotEnoughFunds"
+              ? notEnoughFundsPayer(transaction, reasonData as Record<string, unknown> | undefined)
+              : undefined;
+            // /settle also broadcasts txs sponsored by someone else, so only an empty relay wallet
+            // is an operator alert (and relay-side); a third-party sponsor being short is a warning.
+            const sponsorAddress = insufficientFundsPayer === "sponsor" ? this.sponsorToAddress(transaction) : undefined;
+            const relaySponsor = this.isRelaySponsor(sponsorAddress);
+            if (insufficientFundsPayer === "sponsor") {
+              this.logger[relaySponsor ? "error" : "warn"](
+                relaySponsor
+                  ? "operator_alert_sponsor_short"
+                  : "Broadcast rejected: third-party sponsor cannot cover the fee (NotEnoughFunds), not retrying",
+                {
+                  status: broadcastResponse.status,
+                  error: errorMessage,
+                  details: errorDetails,
+                  clientRejection: matchedReason,
+                  sponsorAddress,
+                  relaySponsor,
+                  sponsorNonce: sponsorNonceForLog,
+                  expected: reasonData?.expected,
+                  actual: reasonData?.actual,
+                  nodeUrl: target.baseUrl,
+                }
+              );
+            } else if (matchedReason) {
               this.logger.warn("Broadcast rejected by node (client error), not retrying", {
                 status: broadcastResponse.status,
                 error: errorMessage,
@@ -1043,6 +1091,8 @@ export class SettlementService {
               details: errorDetails,
               retryable: false,
               clientRejection: matchedReason,
+              ...(insufficientFundsPayer && { insufficientFundsPayer }),
+              ...(relaySponsor && { relaySponsorShort: true }),
               nodeUrl: target.baseUrl,
               httpStatus: broadcastResponse.status,
             };

@@ -249,18 +249,24 @@ export class Settle extends BaseEndpoint {
     failureCtx: { tokenType?: TokenType; amount?: string },
     v2Error: (errorReason: string, status: 200 | 400 | 409 | 500) => Response
   ): Response {
-    const isClientError = failure.clientRejection !== undefined || failure.responsible === "sender";
+    // The relay's own sponsor wallet being short is on the relay, even though the node calls it NotEnoughFunds.
+    const relayShort = failure.relaySponsorShort === true;
+    const isClientError = !relayShort && (failure.clientRejection !== undefined || failure.responsible === "sender");
     logger.warn("Broadcast failed", {
       error: failure.error,
       details: failure.details,
       responsible: failure.responsible,
       clientRejection: failure.clientRejection,
+      relaySponsorShort: failure.relaySponsorShort,
       nonceConflict: failure.nonceConflict,
       tooMuchChaining: failure.tooMuchChaining,
     });
     c.executionCtx.waitUntil(
-      statsService.logFailure("settle", isClientError, failureCtx, isClientError ? "invalid_transaction" : "broadcast_failure").catch(() => {})
+      statsService.logFailure("settle", isClientError, failureCtx, isClientError ? "invalid_transaction" : relayShort ? "sponsor_exhausted" : "broadcast_failure").catch(() => {})
     );
+    if (relayShort) {
+      return v2Error(X402_V2_ERROR_CODES.BROADCAST_FAILED, 200);
+    }
     if (failure.clientRejection) {
       return v2Error(mapClientRejectionToV2Code(failure.clientRejection), 200);
     }
