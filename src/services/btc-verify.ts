@@ -658,7 +658,8 @@ export class BtcVerifyService {
     }
 
     if (encodingFallback) {
-      this.logger.warn("BIP-137 P2PKH header names the other key encoding than the address uses (non-standard signer)", {
+      // Info, not warn: some long-standing wallets always sign this way.
+      this.logger.info("BIP-137 P2PKH header names the other key encoding than the address uses (non-standard signer)", {
         btcAddress,
         addressType,
       });

@@ -5,8 +5,8 @@ import { hashSha256Sync } from "@stacks/encryption";
 import { BtcVerifyService, BTC_MESSAGES } from "../services/btc-verify";
 import type { Logger } from "../types";
 
-const warn = vi.fn();
-const logger = { debug() {}, info() {}, warn, error() {} } as unknown as Logger;
+const info = vi.fn();
+const logger = { debug() {}, info, warn() {}, error() {} } as unknown as Logger;
 
 // BIP-137 message hash: dsha256("\x18Bitcoin Signed Message:\n" || varint(len) || msg)
 function bip137Hash(message: string): Uint8Array {
@@ -46,31 +46,31 @@ describe("BIP-137 P2PKH signatures (header 27-34)", () => {
     expect(res.valid, `valid uncompressed sig rejected: ${!res.valid && res.error}`).toBe(true);
   });
 
-  it("still accepts a header-27 signature for the compressed-key address, with a warning", () => {
+  it("still accepts a header-27 signature for the compressed-key address, and logs it", () => {
     // Non-standard, but some signers use 27-30 for compressed keys; the signature still proves
     // control of the key, so rejecting it would only lock those wallets out.
-    warn.mockClear();
+    info.mockClear();
     const compressedAddress = p2pkh(secp256k1.getPublicKey(priv, true)).address!;
     const sig = signBip137(priv, BTC_MESSAGES.BASE, 27);
     const res = svc.verify(compressedAddress, BTC_MESSAGES.BASE, sig);
     expect(res.valid, `compressed fallback rejected: ${!res.valid && res.error}`).toBe(true);
-    expect(warn).toHaveBeenCalledWith(expect.stringContaining("other key encoding"), expect.anything());
+    expect(info).toHaveBeenCalledWith(expect.stringContaining("other key encoding"), expect.anything());
   });
 
-  it("still accepts a header-31 signature for the uncompressed-key address, with a warning", () => {
-    warn.mockClear();
+  it("still accepts a header-31 signature for the uncompressed-key address, and logs it", () => {
+    info.mockClear();
     const uncompressedAddress = p2pkh(secp256k1.getPublicKey(priv, false)).address!;
     const sig = signBip137(priv, BTC_MESSAGES.BASE, 31);
     const res = svc.verify(uncompressedAddress, BTC_MESSAGES.BASE, sig);
     expect(res.valid, `uncompressed fallback rejected: ${!res.valid && res.error}`).toBe(true);
-    expect(warn).toHaveBeenCalledWith(expect.stringContaining("other key encoding"), expect.anything());
+    expect(info).toHaveBeenCalledWith(expect.stringContaining("other key encoding"), expect.anything());
   });
 
   it("does not warn when the header names the address's own encoding", () => {
-    warn.mockClear();
+    info.mockClear();
     const address = p2pkh(secp256k1.getPublicKey(priv, false)).address!;
     expect(svc.verify(address, BTC_MESSAGES.BASE, signBip137(priv, BTC_MESSAGES.BASE, 27)).valid).toBe(true);
-    expect(warn).not.toHaveBeenCalledWith(expect.stringContaining("other key encoding"), expect.anything());
+    expect(info).not.toHaveBeenCalledWith(expect.stringContaining("other key encoding"), expect.anything());
   });
 
   it("rejects a header-27 signature for an unrelated address", () => {
