@@ -212,7 +212,8 @@ function formatBitcoinMessage(message: string): Uint8Array {
 
 /**
  * Extract recovery ID from a BIP-137 header byte.
- * Header ranges: 27-30 (P2PKH uncomp), 31-34 (P2PKH comp), 35-38 (P2SH-P2WPKH), 39-42 (P2WPKH)
+ * Header ranges: 27-30 (P2PKH uncomp), 31-34 (P2PKH comp), 35-38 (P2SH-P2WPKH), 39-42 (P2WPKH).
+ * For P2PKH (27-34) the key encoding is a hint: verifyBip137 accepts the other encoding as a fallback.
  */
 function bip137RecoveryId(header: number): number {
   if (header >= 27 && header <= 30) return header - 27;
@@ -240,19 +241,20 @@ function isBip137Signature(sigBytes: Uint8Array): boolean {
  * 1. Decode base64 → 65 bytes: [header, r(32), s(32)]
  * 2. Build double-SHA256 of the bitcoin-prefixed message
  * 3. Recover the public key using the recovery ID embedded in header
- * 4. Derive the expected address from the recovered pubkey (type inferred from header)
+ * 4. Derive the expected address from the recovered pubkey (type inferred from header; for
+ *    P2PKH headers both key encodings are tried, see below)
  * 5. Compare derived address to the provided address
  *
- * Headers 27-30 commit to the uncompressed key, so the uncompressed P2PKH address is checked
- * first. Some signers still use 27-30 for a compressed-key address; that address is accepted as a
- * fallback (`compressedFallback: true`) so those wallets are not locked out. The signature still
- * proves control of the key, so this costs nothing in security.
+ * P2PKH headers name the key encoding: 27-30 uncompressed, 31-34 compressed. The encoding the
+ * header names is checked first. Some signers pick the wrong range, so the other encoding's
+ * address is accepted as a fallback (`encodingFallback: true`) rather than locking those wallets
+ * out. The signature still proves control of the key, so this costs nothing in security.
  */
 function verifyBip137(
   address: string,
   message: string,
   signatureBase64: string
-): { verified: boolean; compressedFallback?: boolean } {
+): { verified: boolean; encodingFallback?: boolean } {
   const sigBytes = new Uint8Array(Buffer.from(signatureBase64, "base64"));
   if (sigBytes.length !== 65) return { verified: false };
 
@@ -287,24 +289,21 @@ function verifyBip137(
   const compressedPubKey = recoveredPoint.toBytes(true);
 
   // Derive address from recovered pubkey, matching the type indicated by header
-  // 27-30: P2PKH uncompressed (compressed accepted as a fallback, see above)
-  // 31-34: P2PKH compressed
+  // 27-30: P2PKH uncompressed, 31-34: P2PKH compressed (each accepts the other as a fallback)
   // 35-38: P2SH-P2WPKH (wrapped SegWit) → p2sh(p2wpkh(...))
   // 39-42: P2WPKH native SegWit
   try {
     const network = detectBtcNetwork(address);
-    if (wantsUncompressed) {
-      if (p2pkh(recoveredPoint.toBytes(false), network).address === address) return { verified: true };
-      if (p2pkh(compressedPubKey, network).address === address) {
-        return { verified: true, compressedFallback: true };
-      }
+    if (header >= 27 && header <= 34) {
+      const uncompressedAddr = p2pkh(recoveredPoint.toBytes(false), network).address;
+      const compressedAddr = p2pkh(compressedPubKey, network).address;
+      const [named, other] = wantsUncompressed ? [uncompressedAddr, compressedAddr] : [compressedAddr, uncompressedAddr];
+      if (named === address) return { verified: true };
+      if (other === address) return { verified: true, encodingFallback: true };
       return { verified: false };
     }
     let derivedAddress: string | undefined;
-    if (header >= 31 && header <= 34) {
-      // P2PKH compressed
-      derivedAddress = p2pkh(compressedPubKey, network).address;
-    } else if (header >= 35 && header <= 38) {
+    if (header >= 35 && header <= 38) {
       // P2SH-P2WPKH (wrapped SegWit)
       const inner = p2wpkh(compressedPubKey, network);
       derivedAddress = p2sh(inner, network).address;
@@ -646,7 +645,7 @@ export class BtcVerifyService {
     timestamp?: string,
     addressType?: BtcAddressType
   ): BtcVerifyResult {
-    const { verified, reason, usedLegacy, compressedFallback } =
+    const { verified, reason, usedLegacy, encodingFallback } =
       this.verifySignatureWithReason(btcAddress, message, signature);
 
     if (!verified) {
@@ -658,8 +657,8 @@ export class BtcVerifyService {
       };
     }
 
-    if (compressedFallback) {
-      this.logger.warn("BIP-137 header 27-30 accepted for a compressed-key address (non-standard signer)", {
+    if (encodingFallback) {
+      this.logger.warn("BIP-137 P2PKH header names the other key encoding than the address uses (non-standard signer)", {
         btcAddress,
         addressType,
       });
@@ -739,7 +738,7 @@ export class BtcVerifyService {
     address: string,
     message: string,
     signature: string
-  ): { verified: boolean; reason?: string; usedLegacy?: boolean; compressedFallback?: boolean } {
+  ): { verified: boolean; reason?: string; usedLegacy?: boolean; encodingFallback?: boolean } {
     try {
       const sigBytes = new Uint8Array(Buffer.from(signature, "base64"));
 
