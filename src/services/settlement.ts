@@ -1027,8 +1027,13 @@ export class SettlementService {
               ? notEnoughFundsPayer(transaction, reasonData as Record<string, unknown> | undefined)
               : undefined;
             if (insufficientFundsPayer === "sponsor") {
-              this.logger.error("Broadcast rejected: sponsor cannot cover the fee (NotEnoughFunds), not retrying", {
+              // Warn, not error: /settle also broadcasts txs sponsored by someone else, so this may not
+              // be the relay's wallet. sponsorSigner (hash160) says whose it is.
+              this.logger.warn("Broadcast rejected: sponsor cannot cover the fee (NotEnoughFunds), not retrying", {
                 status: broadcastResponse.status,
+                sponsorSigner: "sponsorSpendingCondition" in transaction.auth
+                  ? transaction.auth.sponsorSpendingCondition.signer
+                  : undefined,
                 details: errorDetails,
                 sponsorNonce: sponsorNonceForLog,
                 expected: reasonData?.expected,

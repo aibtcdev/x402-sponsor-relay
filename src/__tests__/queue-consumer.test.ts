@@ -262,9 +262,11 @@ describe("queue consumer (payment sponsor via SponsorWalletDO)", () => {
       httpStatus: 400, retryable: false,
     }));
 
-    // A top-up can fix it within minutes: retried with backoff first...
+    // A top-up can fix it within minutes: retried on the slow (minutes-long) backoff first...
     const first = await run(kv, "pay_sponsor_short", 1);
-    expect(first.retry).toHaveBeenCalledTimes(1);
+    expect(first.retry).toHaveBeenCalledWith({ delaySeconds: 30 });
+    const fourth = await run(kv, "pay_sponsor_short", 4);
+    expect(fourth.retry).toHaveBeenCalledWith({ delaySeconds: 240 });
     expect(await getPaymentRecord(kv, "pay_sponsor_short")).toEqual(expect.objectContaining({ status: "queued" }));
 
     // ...then failed as a sponsor-side exhaustion, not a client error, once attempts run out.

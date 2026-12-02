@@ -16,6 +16,7 @@ import {
 } from "../schemas";
 import { checkAndRecordMalformed, MALFORMED_BLOCK_THRESHOLD } from "../middleware";
 import type { AppContext, SponsorRequest } from "../types";
+import { SERVICE_DEGRADED_RETRY_AFTER_S } from "../types";
 import { buildExplorerUrl, extractTransferDetails, stripHexPrefix } from "../utils";
 
 /**
@@ -321,10 +322,13 @@ export class Sponsor extends BaseEndpoint {
           return this.clientRejectionResponse(c, "TooMuchChaining", sent.details);
         }
         if (sponsorShort) {
-          return this.preflightRejectionResponse(c, {
-            code: "SPONSOR_EXHAUSTED",
+          return this.err(c, {
             error: "The relay's sponsor wallet cannot cover the fee. Retry later, or send without sponsorship (pay your own fee).",
+            code: "SPONSOR_EXHAUSTED",
+            status: 503,
+            details: sent.details,
             retryable: true,
+            retryAfter: SERVICE_DEGRADED_RETRY_AFTER_S,
           });
         }
         if (sent.clientRejection) {

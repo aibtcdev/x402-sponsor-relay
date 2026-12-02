@@ -313,10 +313,11 @@ async function recordBroadcastBookkeeping(
 }
 
 /** Queue backoff for a payment that may go through later (seconds). */
-function retryDelaySeconds(attempt: number, senderNotReady: boolean): number {
-  // A sender's next payment waits for the previous one to execute and Hiro to index it:
+function retryDelaySeconds(attempt: number, slowBackoff: boolean): number {
+  // Slow: waiting on something outside the relay's control (the sender's previous tx executing and
+  // Hiro indexing it, or an operator topping up the sponsor wallet):
   // 30s, 60s, 120s, 240s — about 7.5 minutes before the last attempt.
-  return senderNotReady ? Math.min(240, 30 * Math.pow(2, attempt - 1)) : Math.min(30, Math.pow(2, attempt));
+  return slowBackoff ? Math.min(240, 30 * Math.pow(2, attempt - 1)) : Math.min(30, Math.pow(2, attempt));
 }
 
 /**
@@ -362,8 +363,8 @@ async function handleSponsorFailure(
     fields: Partial<PaymentRecord>,
     action: string,
     responsibleParty: "sender" | "sponsor",
-    senderNotReady: boolean,
-    level: "info" | "warn" = senderNotReady ? "info" : "warn"
+    slowBackoff: boolean,
+    level: "info" | "warn" = slowBackoff ? "info" : "warn"
   ) => {
     const queued = transitionPayment(record, "queued", fields);
     await putPaymentRecord(kv, queued);
@@ -377,7 +378,7 @@ async function handleSponsorFailure(
       attempt,
       responsibleParty,
     }, level);
-    message.retry({ delaySeconds: retryDelaySeconds(attempt, senderNotReady) });
+    message.retry({ delaySeconds: retryDelaySeconds(attempt, slowBackoff) });
   };
 
   logger.warn("Sponsor/broadcast did not go through", {
@@ -455,7 +456,7 @@ async function handleSponsorFailure(
   // Sponsor-side: daily budget, sponsor congestion, sponsor nonce contention, node/network errors.
   const budget = sent.error === "Daily sponsor budget reached";
   // NotEnoughFunds on the fee payer: our sponsor wallet is short, not the sender. A top-up can
-  // fix it within minutes, so it is retried with backoff (unlike the budget) and only then failed.
+  // fix it within minutes, so it is retried on the slow backoff (unlike the budget) and only then failed.
   const sponsorShort = sent.insufficientFundsPayer === "sponsor";
   const clientRejection = sponsorShort ? undefined : sent.clientRejection;
   const sponsorReason = budget || sponsorShort ? "sponsor_exhausted"
@@ -465,7 +466,7 @@ async function handleSponsorFailure(
     : sent.responsible === "sponsor" ? "sponsor_failure"
     : "broadcast_failure";
   if (sponsorShort && canRetry) {
-    await requeue({ error: `Sponsor wallet short: ${sent.error}` }, "queue_retry_sponsor_short", "sponsor", false, "warn");
+    await requeue({ error: `Sponsor wallet short: ${sent.error}` }, "queue_retry_sponsor_short", "sponsor", true, "warn");
     return;
   }
   // The daily budget only resets at UTC midnight — retrying in seconds cannot help.
