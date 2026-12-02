@@ -5,7 +5,7 @@
  * requests on the same key can still race (KV read-modify-write is not atomic).
  */
 
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AuthService } from "../services/auth";
 import { MemoryKV } from "./helpers/memory-kv";
 import type { Logger } from "../types";
@@ -25,7 +25,16 @@ async function bookSponsoredFee(auth: AuthService, fee: bigint): Promise<void> {
   await auth.recordUsage(KEY_ID, { success: true, tokenType: "sBTC", amount: "1000", fee });
 }
 
-const today = () => new Date().toISOString().split("T")[0];
+// Pin the clock so recordUsage and the read below agree on the UTC date.
+const NOW = new Date("2026-06-15T12:00:00Z");
+const today = () => NOW.toISOString().split("T")[0];
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(NOW);
+});
+afterEach(() => {
+  vi.useRealTimers();
+});
 
 describe("sponsor fee accounting", () => {
   it("books one sponsored payment's fee once", async () => {
