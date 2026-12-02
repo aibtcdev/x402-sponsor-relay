@@ -895,7 +895,8 @@ export class SettlementService {
           let errorDetails = responseText.slice(0, 500);
 
           // reason_data from stacks-core: includes is_origin for TooMuchChaining/BadNonce
-          type StacksReasonData = { is_origin?: boolean; principal?: string; expected?: number; actual?: number; message?: string };
+          // NotEnoughFunds/FeeTooLow expected/actual arrive as 0x-hex u128 strings (numbers on older nodes).
+          type StacksReasonData = { is_origin?: boolean; principal?: string; expected?: string | number; actual?: string | number; message?: string };
           let reasonData: StacksReasonData | undefined;
           try {
             const errorJson = JSON.parse(responseText) as {
@@ -1047,11 +1048,11 @@ export class SettlementService {
             const insufficientFundsPayer = matchedReason === "NotEnoughFunds"
               ? notEnoughFundsPayer(transaction, reasonData as Record<string, unknown> | undefined)
               : undefined;
+            // /settle also broadcasts txs sponsored by someone else, so only an empty relay wallet
+            // is an operator alert (and relay-side); a third-party sponsor being short is a warning.
+            const sponsorAddress = insufficientFundsPayer === "sponsor" ? this.sponsorToAddress(transaction) : undefined;
+            const relaySponsor = this.isRelaySponsor(sponsorAddress);
             if (insufficientFundsPayer === "sponsor") {
-              // /settle also broadcasts txs sponsored by someone else, so only an empty relay wallet
-              // is an operator alert; a third-party sponsor being short is just a warning.
-              const sponsorAddress = this.sponsorToAddress(transaction);
-              const relaySponsor = this.isRelaySponsor(sponsorAddress);
               this.logger[relaySponsor ? "error" : "warn"](
                 relaySponsor
                   ? "operator_alert_sponsor_short"
@@ -1091,6 +1092,7 @@ export class SettlementService {
               retryable: false,
               clientRejection: matchedReason,
               ...(insufficientFundsPayer && { insufficientFundsPayer }),
+              ...(relaySponsor && { relaySponsorShort: true }),
               nodeUrl: target.baseUrl,
               httpStatus: broadcastResponse.status,
             };

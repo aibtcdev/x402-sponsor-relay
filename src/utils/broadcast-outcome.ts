@@ -65,15 +65,15 @@ export function parseBroadcastOutcome(raw: RawBroadcastError): NodeBroadcastOutc
     case "FeeTooLow":
       return {
         outcome: "fee_too_low",
-        required: typeof reasonData?.expected === "number" ? String(reasonData.expected) : "0",
-        actual: typeof reasonData?.actual === "number" ? String(reasonData.actual) : "0",
+        required: u128String(reasonData?.expected),
+        actual: u128String(reasonData?.actual),
       };
 
     case "NotEnoughFunds":
       return {
         outcome: "insufficient_funds",
-        required: typeof reasonData?.expected === "number" ? String(reasonData.expected) : "0",
-        available: typeof reasonData?.actual === "number" ? String(reasonData.actual) : "0",
+        required: u128String(reasonData?.expected),
+        available: u128String(reasonData?.actual),
       };
 
     case "Deserialization":
@@ -173,4 +173,11 @@ export function isStructuralBroadcastFailure(err: unknown): boolean {
     /failed to deserialize/i.test(msg) ||
     /malformed/i.test(msg)
   );
+}
+
+/** reason_data u128 (0x-hex string from stacks-core, or a plain number/decimal string) as a decimal string; "0" if unreadable. */
+function u128String(value: unknown): string {
+  if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) return String(value);
+  if (typeof value === "string" && /^(0x[0-9a-fA-F]+|\d+)$/.test(value)) return BigInt(value).toString();
+  return "0";
 }

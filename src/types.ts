@@ -1407,6 +1407,8 @@ export type BroadcastOnlyResult =
        *  "sponsor" means the fee payer, so the relay, not the client, should be blamed when
        *  the relay is the sponsor. clientRejection is still set, for /settle. */
       insufficientFundsPayer?: "sender" | "sponsor";
+      /** The short fee payer is the relay's own payment-sponsor wallet: a relay-side failure. */
+      relaySponsorShort?: boolean;
       nodeUrl?: string;
       httpStatus?: number;
       /** Who is responsible for this broadcast failure (see BroadcastAndConfirmResult). */
