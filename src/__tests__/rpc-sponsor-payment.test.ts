@@ -76,8 +76,8 @@ describe("RelayRPC.sponsorPayment", () => {
     expect(doFetch).toHaveBeenCalledTimes(1);
     expect(rateLimit).not.toHaveBeenCalled();
     expect(fetchSpy).not.toHaveBeenCalled();
-
   });
+
   it("reports a sender-side NotEnoughFunds at broadcast as INSUFFICIENT_FUNDS, not BROADCAST_FAILED", async () => {
     const key = makeRandomPrivKey();
     const recipient = getAddressFromPrivateKey(makeRandomPrivKey(), "testnet");
