@@ -623,6 +623,8 @@ export type RelayErrorCode =
  * (~10 minutes) drains.
  */
 export const SERVICE_DEGRADED_RETRY_AFTER_S = 30;
+/** Retry hint when the relay's sponsor wallet can't cover a fee: recovery needs a manual top-up. */
+export const SPONSOR_SHORT_RETRY_AFTER_S = 240;
 
 /**
  * Per-wallet health snapshot returned by NonceDO GET /pool-health.
@@ -1370,6 +1372,8 @@ export type BroadcastAndConfirmResult =
        *  "sponsor" means the fee payer, so the relay, not the client, should be blamed when
        *  the relay is the sponsor. clientRejection is still set, for /settle. */
       insufficientFundsPayer?: "sender" | "sponsor";
+      /** The short fee payer is the relay's own payment-sponsor wallet: a relay-side failure. */
+      relaySponsorShort?: boolean;
       nodeUrl?: string;
       httpStatus?: number;
       /**

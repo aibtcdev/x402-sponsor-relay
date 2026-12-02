@@ -97,5 +97,27 @@ describe("RelayRPC.sponsorPayment", () => {
     });
 
     expect(result).toMatchObject({ success: false, code: "INSUFFICIENT_FUNDS", retryable: false });
+    expect(result).not.toHaveProperty("retryAfter");
+  });
+
+  it("reports the relay's own short sponsor as SPONSOR_EXHAUSTED with a minutes-long retry hint", async () => {
+    const key = makeRandomPrivKey();
+    const recipient = getAddressFromPrivateKey(makeRandomPrivKey(), "testnet");
+    const tx = await makeSTXTokenTransfer({
+      recipient, amount: 100n, senderKey: key, network: "testnet", nonce: 0n, fee: 0n, sponsored: true,
+    });
+    vi.spyOn(SponsorService.prototype, "findSponsored").mockResolvedValue(null);
+    vi.spyOn(SponsorService.prototype, "preflightSponsoredPayment").mockResolvedValue(null);
+    vi.spyOn(SponsorService.prototype, "sponsorAndBroadcast").mockResolvedValue({
+      ok: false, error: "Broadcast failed", details: "NotEnoughFunds", retryable: false,
+      clientRejection: "NotEnoughFunds", insufficientFundsPayer: "sponsor",
+    } as Awaited<ReturnType<SponsorService["sponsorAndBroadcast"]>>);
+    const env = { STACKS_NETWORK: "testnet", PAYMENT_SPONSOR_PRIVATE_KEY: makeRandomPrivKey() } as unknown as Env;
+
+    const result = await new RelayRPC(executionContext, env).sponsorPayment(tx.serialize(), {
+      expectedRecipient: recipient, minAmount: "100", tokenType: "STX",
+    });
+
+    expect(result).toMatchObject({ success: false, code: "SPONSOR_EXHAUSTED", retryable: true, retryAfter: 240 });
   });
 });

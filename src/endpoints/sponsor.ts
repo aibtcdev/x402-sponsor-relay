@@ -16,7 +16,7 @@ import {
 } from "../schemas";
 import { checkAndRecordMalformed, MALFORMED_BLOCK_THRESHOLD } from "../middleware";
 import type { AppContext, SponsorRequest } from "../types";
-import { SERVICE_DEGRADED_RETRY_AFTER_S } from "../types";
+import { SPONSOR_SHORT_RETRY_AFTER_S } from "../types";
 import { buildExplorerUrl, extractTransferDetails, stripHexPrefix } from "../utils";
 
 /**
@@ -328,7 +328,7 @@ export class Sponsor extends BaseEndpoint {
             status: 503,
             details: sent.details,
             retryable: true,
-            retryAfter: SERVICE_DEGRADED_RETRY_AFTER_S,
+            retryAfter: SPONSOR_SHORT_RETRY_AFTER_S,
           });
         }
         if (sent.clientRejection) {

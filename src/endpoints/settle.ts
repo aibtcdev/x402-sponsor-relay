@@ -262,7 +262,7 @@ export class Settle extends BaseEndpoint {
       tooMuchChaining: failure.tooMuchChaining,
     });
     c.executionCtx.waitUntil(
-      statsService.logFailure("settle", isClientError, failureCtx, isClientError ? "invalid_transaction" : "broadcast_failure").catch(() => {})
+      statsService.logFailure("settle", isClientError, failureCtx, isClientError ? "invalid_transaction" : relayShort ? "sponsor_exhausted" : "broadcast_failure").catch(() => {})
     );
     if (relayShort) {
       return v2Error(X402_V2_ERROR_CODES.BROADCAST_FAILED, 200);

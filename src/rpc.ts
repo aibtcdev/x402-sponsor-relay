@@ -28,6 +28,7 @@ import type {
 import { RPC_ERROR_CODES } from "@aibtc/tx-schemas/rpc";
 import { PaymentIdService } from "./services/payment-identifier";
 import type { Env, SettleOptions, SponsorStatusResult } from "./types";
+import { SPONSOR_SHORT_RETRY_AFTER_S } from "./types";
 import {
   buildPaymentCheckStatusUrl,
   createWorkerLogger,
@@ -118,6 +119,8 @@ export type SponsorPaymentResult =
         | "BROADCAST_FAILED";
       error: string;
       retryable: boolean;
+      /** Seconds to wait before retrying, when known (e.g. the relay's sponsor wallet is short). */
+      retryAfter?: number;
     };
 
 export class RelayRPC extends WorkerEntrypoint<Env> {
@@ -190,6 +193,7 @@ export class RelayRPC extends WorkerEntrypoint<Env> {
           : "BROADCAST_FAILED",
         error: `${sent.error}: ${sent.details}`,
         retryable: sent.retryable || sponsorShort,
+        ...(sponsorShort && { retryAfter: SPONSOR_SHORT_RETRY_AFTER_S }),
       };
     }
     logger.info("Sponsored payment broadcast", { txid: sent.txid, payer, fee: sent.fee, sponsorNonce: sent.sponsorNonce });
