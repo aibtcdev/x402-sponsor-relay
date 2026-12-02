@@ -242,10 +242,19 @@ function isBip137Signature(sigBytes: Uint8Array): boolean {
  * 3. Recover the public key using the recovery ID embedded in header
  * 4. Derive the expected address from the recovered pubkey (type inferred from header)
  * 5. Compare derived address to the provided address
+ *
+ * Headers 27-30 commit to the uncompressed key, so the uncompressed P2PKH address is checked
+ * first. Some signers still use 27-30 for a compressed-key address; that address is accepted as a
+ * fallback (`compressedFallback: true`) so those wallets are not locked out. The signature still
+ * proves control of the key, so this costs nothing in security.
  */
-function verifyBip137(address: string, message: string, signatureBase64: string): boolean {
+function verifyBip137(
+  address: string,
+  message: string,
+  signatureBase64: string
+): { verified: boolean; compressedFallback?: boolean } {
   const sigBytes = new Uint8Array(Buffer.from(signatureBase64, "base64"));
-  if (sigBytes.length !== 65) return false;
+  if (sigBytes.length !== 65) return { verified: false };
 
   const header = sigBytes[0];
   const rBytes = sigBytes.slice(1, 33);
@@ -255,7 +264,7 @@ function verifyBip137(address: string, message: string, signatureBase64: string)
   try {
     recoveryId = bip137RecoveryId(header);
   } catch {
-    return false;
+    return { verified: false };
   }
 
   // Compute message hash
@@ -263,44 +272,49 @@ function verifyBip137(address: string, message: string, signatureBase64: string)
   const messageHash = doubleSha256(formattedMessage);
 
   // Recover public key from signature.
-  // BIP-137 headers 27-30 commit to the *uncompressed* P2PKH key, so the address
-  // must be derived from the 65-byte encoding; 31-42 all use the compressed key.
-  // Forcing the compressed form here made header-27 signatures validate against
-  // the compressed address and rejected legitimate uncompressed-key wallets.
+  // BIP-137 headers 27-30 commit to the *uncompressed* P2PKH key, so the address is derived from
+  // the 65-byte encoding; 31-42 all use the compressed key.
   const wantsUncompressed = header >= 27 && header <= 30;
-  let recoveredPubKey: Uint8Array;
+  let recoveredPoint: ReturnType<InstanceType<typeof secp256k1.Signature>["recoverPublicKey"]>;
   try {
     const r = BigInt("0x" + Buffer.from(rBytes).toString("hex"));
     const s = BigInt("0x" + Buffer.from(sBytes).toString("hex"));
     const sig = new secp256k1.Signature(r, s, recoveryId);
-    const recoveredPoint = sig.recoverPublicKey(messageHash);
-    recoveredPubKey = recoveredPoint.toBytes(!wantsUncompressed);
+    recoveredPoint = sig.recoverPublicKey(messageHash);
   } catch {
-    return false;
+    return { verified: false };
   }
+  const compressedPubKey = recoveredPoint.toBytes(true);
 
   // Derive address from recovered pubkey, matching the type indicated by header
-  // 27-30: P2PKH uncompressed
+  // 27-30: P2PKH uncompressed (compressed accepted as a fallback, see above)
   // 31-34: P2PKH compressed
   // 35-38: P2SH-P2WPKH (wrapped SegWit) → p2sh(p2wpkh(...))
   // 39-42: P2WPKH native SegWit
   try {
     const network = detectBtcNetwork(address);
+    if (wantsUncompressed) {
+      if (p2pkh(recoveredPoint.toBytes(false), network).address === address) return { verified: true };
+      if (p2pkh(compressedPubKey, network).address === address) {
+        return { verified: true, compressedFallback: true };
+      }
+      return { verified: false };
+    }
     let derivedAddress: string | undefined;
-    if (header >= 27 && header <= 34) {
-      // P2PKH — encoding already selected above from the header byte
-      derivedAddress = p2pkh(recoveredPubKey, network).address;
+    if (header >= 31 && header <= 34) {
+      // P2PKH compressed
+      derivedAddress = p2pkh(compressedPubKey, network).address;
     } else if (header >= 35 && header <= 38) {
       // P2SH-P2WPKH (wrapped SegWit)
-      const inner = p2wpkh(recoveredPubKey, network);
+      const inner = p2wpkh(compressedPubKey, network);
       derivedAddress = p2sh(inner, network).address;
     } else if (header >= 39 && header <= 42) {
       // P2WPKH (native SegWit)
-      derivedAddress = p2wpkh(recoveredPubKey, network).address;
+      derivedAddress = p2wpkh(compressedPubKey, network).address;
     }
-    return derivedAddress === address;
+    return { verified: derivedAddress === address };
   } catch {
-    return false;
+    return { verified: false };
   }
 }
 
@@ -632,7 +646,8 @@ export class BtcVerifyService {
     timestamp?: string,
     addressType?: BtcAddressType
   ): BtcVerifyResult {
-    const { verified, reason, usedLegacy } = this.verifySignatureWithReason(btcAddress, message, signature);
+    const { verified, reason, usedLegacy, compressedFallback } =
+      this.verifySignatureWithReason(btcAddress, message, signature);
 
     if (!verified) {
       this.logger.warn(`${path} signature verification failed`, { btcAddress, message, addressType, reason });
@@ -641,6 +656,13 @@ export class BtcVerifyService {
         error: `Invalid signature for ${path} message`,
         code: "INVALID_SIGNATURE",
       };
+    }
+
+    if (compressedFallback) {
+      this.logger.warn("BIP-137 header 27-30 accepted for a compressed-key address (non-standard signer)", {
+        btcAddress,
+        addressType,
+      });
     }
 
     if (usedLegacy) {
@@ -717,14 +739,13 @@ export class BtcVerifyService {
     address: string,
     message: string,
     signature: string
-  ): { verified: boolean; reason?: string; usedLegacy?: boolean } {
+  ): { verified: boolean; reason?: string; usedLegacy?: boolean; compressedFallback?: boolean } {
     try {
       const sigBytes = new Uint8Array(Buffer.from(signature, "base64"));
 
       if (isBip137Signature(sigBytes)) {
         // BIP-137 path: P2PKH (1...) and P2SH-P2WPKH (3...)
-        const verified = verifyBip137(address, message, signature);
-        return { verified };
+        return verifyBip137(address, message, signature);
       } else {
         // BIP-322 path: P2WPKH (bc1q...) and P2TR (bc1p...)
         const addressType = detectAddressType(address);
