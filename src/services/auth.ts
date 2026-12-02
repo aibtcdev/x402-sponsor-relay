@@ -316,6 +316,14 @@ export class AuthService {
     await this.kv.put(dailyKey, JSON.stringify(usage), {
       expirationTtl: 90 * 24 * 60 * 60,
     });
+
+    if (data.fee !== undefined) {
+      this.logger.debug("Fee recorded for API key", {
+        keyId,
+        feeAmount: data.fee.toString(),
+        totalToday: usage.feesPaid,
+      });
+    }
   }
 
   /**

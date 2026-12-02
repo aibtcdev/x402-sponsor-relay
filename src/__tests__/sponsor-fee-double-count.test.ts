@@ -1,7 +1,8 @@
 /**
  * Regression guard: a sponsored payment's fee is charged to the API key's daily spending cap
  * exactly once (#494), and in the same KV write as the request counters and volume, so a stale
- * read between two writes cannot drop it from the cap.
+ * read between two sequential writes for one request cannot drop it from the cap. Concurrent
+ * requests on the same key can still race (KV read-modify-write is not atomic).
  */
 
 import { describe, expect, it, vi } from "vitest";

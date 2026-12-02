@@ -370,12 +370,22 @@ export class Sponsor extends BaseEndpoint {
       );
 
       // Counters, volume and the fee in one write: the fee is charged to the daily cap exactly once.
-      await authService.recordUsage(metadata.keyId, {
-        success: true,
-        tokenType: txTokenType,
-        amount: txAmount,
-        fee: BigInt(fee),
-      });
+      // The tx is already broadcast, so a failed write must not turn this into a 500 without a txid.
+      try {
+        await authService.recordUsage(metadata.keyId, {
+          success: true,
+          tokenType: txTokenType,
+          amount: txAmount,
+          fee: BigInt(fee),
+        });
+      } catch (e) {
+        logger.error("Failed to record API key usage after broadcast", {
+          keyId: metadata.keyId,
+          txid,
+          fee,
+          error: e instanceof Error ? e.message : String(e),
+        });
+      }
 
       logger.info("Transaction sponsored and broadcast", {
         txid,
