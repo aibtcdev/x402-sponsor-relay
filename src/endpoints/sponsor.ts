@@ -369,8 +369,6 @@ export class Sponsor extends BaseEndpoint {
       // Falls back to { tokenType: "STX", amount: "0" } on any error.
       const { tokenType: txTokenType, amount: txAmount } = extractTransferDetails(validation.transaction, c.env.STACKS_NETWORK);
 
-      await authService.recordFeeSpent(metadata.keyId, BigInt(fee));
-
       // Record successful transaction in global stats (fire-and-forget, never blocks response)
       c.executionCtx.waitUntil(
         statsService.logTransaction({
@@ -386,13 +384,33 @@ export class Sponsor extends BaseEndpoint {
         }).catch(() => {})
       );
 
-      // Also record usage for the API key (for volume tracking)
-      await authService.recordUsage(metadata.keyId, {
-        success: true,
-        tokenType: txTokenType,
-        amount: txAmount,
-        fee,
-      });
+      // Counters, volume and the fee in one write: the fee is charged to the daily cap exactly once.
+      // The tx is already broadcast, so a failed write must not turn this into a 500 without a txid
+      // or delay the response. KV rejects bursts of writes to one key, so retry in the background
+      // with backoff, and log an error if the fee still can't be booked.
+      const usage = { success: true, tokenType: txTokenType, amount: txAmount, fee: BigInt(fee) };
+      try {
+        await authService.recordUsage(metadata.keyId, usage);
+      } catch (first) {
+        c.executionCtx.waitUntil((async () => {
+          let last: unknown = first;
+          for (const delayMs of [1_000, 3_000]) {
+            await new Promise((r) => setTimeout(r, delayMs));
+            try {
+              await authService.recordUsage(metadata.keyId, usage);
+              return;
+            } catch (e) {
+              last = e;
+            }
+          }
+          logger.error("Failed to record API key usage after broadcast; fee not charged to the daily cap", {
+            keyId: metadata.keyId,
+            txid,
+            fee,
+            error: last instanceof Error ? last.message : String(last),
+          });
+        })());
+      }
 
       logger.info("Transaction sponsored and broadcast", {
         txid,
