@@ -31,7 +31,16 @@ import type {
   SenderWedgeStatus,
   SponsorHeld,
 } from "../types";
-import { getHiroBaseUrl, getHiroHeaders, stripHexPrefix, decodeClarityUint } from "../utils";
+import {
+  getHiroBaseUrl,
+  getHiroHeaders,
+  stripHexPrefix,
+  decodeClarityUint,
+  fetchFtBalanceByContract,
+  hiroStxBalancePath,
+  HiroHttpError,
+  v1StxFromV3,
+} from "../utils";
 import type { BudgetName, SponsorWalletResult } from "../durable-objects/sponsor-wallet-do";
 import { FeeService } from "./fee";
 
@@ -1319,27 +1328,29 @@ export class SponsorService {
 
   /** Sender balance of STX (unlocked) or a SIP-010 contract id; null when Hiro could not be read. */
   private async fetchSenderBalance(address: string, asset: string): Promise<bigint | null> {
-    const url = `${getHiroBaseUrl(this.env.STACKS_NETWORK)}/extended/v1/address/${address}/balances`;
+    const base = getHiroBaseUrl(this.env.STACKS_NETWORK);
+    const init: RequestInit = {
+      headers: getHiroHeaders(this.env.HIRO_API_KEY),
+      signal: AbortSignal.timeout(HIRO_BALANCE_TIMEOUT_MS),
+    };
     try {
-      const response = await fetch(url, {
-        headers: getHiroHeaders(this.env.HIRO_API_KEY),
-        signal: AbortSignal.timeout(HIRO_BALANCE_TIMEOUT_MS),
-      });
-      if (!response.ok) {
-        this.logger.warn("Hiro balances error during sponsor preflight", { address, status: response.status });
+      if (asset === "STX") {
+        const response = await fetch(`${base}${hiroStxBalancePath(address)}`, init);
+        if (!response.ok) {
+          this.logger.warn("Hiro balances error during sponsor preflight", { address, status: response.status });
+          return null;
+        }
+        const stx = v1StxFromV3(await response.json());
+        if (!stx) return null;
+        return BigInt(stx.balance) - BigInt(stx.locked);
+      }
+      // Hiro lists fungible tokens as "<contract id>::<asset name>"; null = not found within the page cap
+      return await fetchFtBalanceByContract(base, address, asset, init);
+    } catch (e) {
+      if (e instanceof HiroHttpError) {
+        this.logger.warn("Hiro balances error during sponsor preflight", { address, status: e.status });
         return null;
       }
-      const data = (await response.json()) as {
-        stx?: { balance?: string; locked?: string };
-        fungible_tokens?: Record<string, { balance?: string }>;
-      };
-      if (asset === "STX") {
-        return BigInt(data.stx?.balance ?? "0") - BigInt(data.stx?.locked ?? "0");
-      }
-      // Hiro keys fungible tokens as "<contract id>::<asset name>"
-      const entry = Object.entries(data.fungible_tokens ?? {}).find(([k]) => k.startsWith(`${asset}::`));
-      return BigInt(entry?.[1].balance ?? "0");
-    } catch (e) {
       this.logger.warn("Failed to read sender balance during sponsor preflight", {
         address,
         error: e instanceof Error ? e.message : String(e),

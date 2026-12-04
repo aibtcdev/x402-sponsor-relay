@@ -1,6 +1,19 @@
 export { buildExplorerUrl } from "./response";
 export { getHiroBaseUrl, getHiroHeaders, getBroadcastTargets } from "./hiro";
 export type { BroadcastTarget } from "./hiro";
+export {
+  HIRO_V3_MAX_PAGE,
+  HiroHttpError,
+  fetchFtBalanceByContract,
+  hiroFtBalancesPath,
+  hiroNoncesPath,
+  hiroStxBalancePath,
+  hiroTransactionsPath,
+  v1NoncesFromV3,
+  v1StxFromV3,
+  v1TransactionsFromV3,
+} from "./hiro-principals";
+export type { V1NonceFields, V1TxFields } from "./hiro-principals";
 export { createWorkerLogger, isLogsRPC } from "./logger";
 export { shouldEmitLog } from "./log-sampling";
 export {
