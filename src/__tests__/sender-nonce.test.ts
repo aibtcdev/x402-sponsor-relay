@@ -96,9 +96,9 @@ describe("sender nonce recovery boundaries", () => {
 
     vi.spyOn(globalThis, "fetch").mockResolvedValue(
       new Response(JSON.stringify({
-        last_executed_tx_nonce: 9,
-        possible_next_nonce: 10,
-        detected_missing_nonces: [],
+        next_nonce: 10,
+        last_confirmed_nonce: 9,
+        mempool: { last_nonce: null, pending_nonces: [], missing_nonces: [] },
       }), { status: 200 })
     );
 
