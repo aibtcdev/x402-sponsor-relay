@@ -31,6 +31,7 @@ import {
   v1NoncesFromV3,
   v1TransactionsFromV3,
   v1TxFromV3,
+  fetchSponsorMempoolSnapshots,
 } from "../utils";
 import {
   getPaymentRecord,
@@ -2708,56 +2709,44 @@ export class NonceDO {
   }
 
   /**
-   * Fetch all mempool transactions sponsored by the given address in a single Hiro call.
-   * Returns a nonce-indexed map suitable for passing to tx-schemas reconcile().
+   * Fetch the mempool transactions sponsored by each of the given addresses.
+   * Returns, per address, a nonce-indexed map suitable for passing to tx-schemas reconcile().
    *
-   * Phase 4: used by runSchemaReconcileForWallet() to build the mempoolReadByNonce input.
-   * One call per sponsor address per alarm cycle (not per-txid).
+   * Used by the alarm to build runSchemaReconcileForWallet()'s mempoolReadByNonce input.
+   * One scan of GET /extended/v3/mempool/transactions per alarm cycle serves every wallet:
+   * v3 has no route that filters the mempool by sponsor (the v1 address/mempool route did),
+   * so the scan keeps the txs whose sponsor is one of ours (fetchSponsorMempoolSnapshots).
+   * A scan cut short by the page cap is logged and still used: reconcile() acts only on
+   * nonces present in the map, so a missing nonce is never classified as dropped.
    *
    * Throws on HTTP/network error — callers must wrap in try/catch and fail-open.
    */
-  private async fetchMempoolForSponsor(
-    sponsorAddress: string
-  ): Promise<Record<number, HiroSponsorTxView>> {
+  private async fetchMempoolForSponsors(
+    sponsorAddresses: string[]
+  ): Promise<Map<string, Record<number, HiroSponsorTxView>>> {
     const base = getHiroBaseUrl(this.env.STACKS_NETWORK ?? "testnet");
     const headers = getHiroHeaders(this.env.HIRO_API_KEY);
-    // Use /extended/v1/address/{principal}/mempool — returns mempool txs where the
-    // principal appears as sender OR sponsor. Required because sponsored txs have
-    // the user (not the relay) as origin sender, so ?sender_address=<sponsor> on
-    // /extended/v1/tx/mempool would miss them entirely.
-    // Still v1: its v3 replacement, /extended/v3/principals/{p}/mempool/transactions, matches
-    // only sender, token-transfer recipient and contract ids, never the sponsor, so it would
-    // return none of these txs. When Hiro answers this route with an error (429 "Please update
-    // to new endpoint"), the throw below makes callers skip the snapshot (fail-open).
-    const url = `${base}/extended/v1/address/${encodeURIComponent(sponsorAddress)}/mempool?limit=50&offset=0`;
-    const response = await fetch(url, {
+    const scan = await fetchSponsorMempoolSnapshots(base, sponsorAddresses, {
       headers,
       signal: AbortSignal.timeout(HIRO_NONCE_FETCH_TIMEOUT_MS),
     });
-    if (!response.ok) {
-      const body = await response.text().catch(() => "");
-      throw new Error(`Hiro mempool fetch failed: ${response.status} ${response.statusText} url=${url} body=${body}`);
-    }
-    const data = (await response.json()) as { results?: unknown[]; total?: number };
-    const results = Array.isArray(data?.results) ? data.results : [];
-    if (typeof data?.total === "number" && data.total > results.length) {
+    if (scan.truncated) {
       this.log("warn", "mempool_snapshot_truncated", {
-        sponsorAddress,
-        total: data.total,
-        fetched: results.length,
+        sponsorAddresses,
+        pages: scan.pages,
+        scanned: scan.scanned,
       });
     }
-    const byNonce: Record<number, HiroSponsorTxView> = {};
-    for (const item of results) {
-      const parsed = HiroSponsorTxViewSchema.safeParse(item);
-      if (!parsed.success) continue;
-      const tx = parsed.data;
-      // Only include txs where this address is the sponsor (not gap-fills where it's also origin)
-      if (tx.sponsor_address !== sponsorAddress) continue;
-      if (tx.sponsor_nonce === undefined) continue;
-      byNonce[tx.sponsor_nonce] = tx;
+    const out = new Map<string, Record<number, HiroSponsorTxView>>();
+    for (const [address, txs] of scan.bySponsor) {
+      const byNonce: Record<number, HiroSponsorTxView> = {};
+      for (const [nonce, tx] of Object.entries(txs)) {
+        const parsed = HiroSponsorTxViewSchema.safeParse(tx);
+        if (parsed.success) byNonce[Number(nonce)] = parsed.data;
+      }
+      out.set(address, byNonce);
     }
-    return byNonce;
+    return out;
   }
 
   /**
@@ -7466,7 +7455,7 @@ export class NonceDO {
    * Inputs:
    * - ledger: built from nonce_intents via buildSponsorLedger()
    * - wallet: WalletCapacity from buildWalletCapacity()
-   * - mempoolSnapshot: nonce-indexed mempool read from fetchMempoolForSponsor()
+   * - mempoolSnapshot: nonce-indexed mempool read from fetchMempoolForSponsors()
    *
    * Handles reconcile result:
    * - inFlightPendingIndex: grace-window entries — leave completely alone (no adopt/quarantine/re-broadcast)
@@ -8778,17 +8767,16 @@ export class NonceDO {
     // Pre-fetch mempool snapshots in parallel — null means Hiro was unreachable for that wallet.
     // Must stay outside blockConcurrencyWhile; sequential I/O inside the lock risks the 30 s budget.
     const prefetchedMempoolSnapshots = new Map<number, Record<number, HiroSponsorTxView> | null>();
-    if (this.isWalletCapacityEnabled()) {
-      await Promise.all(
-        reconcileWalletsPre.map(async ({ walletIndex, address }) => {
-          try {
-            const snapshot = await this.fetchMempoolForSponsor(address);
-            prefetchedMempoolSnapshots.set(walletIndex, snapshot);
-          } catch (_e) {
-            prefetchedMempoolSnapshots.set(walletIndex, null);
-          }
-        })
-      );
+    if (this.isWalletCapacityEnabled() && reconcileWalletsPre.length > 0) {
+      // One mempool scan serves every wallet in this slice.
+      try {
+        const snapshots = await this.fetchMempoolForSponsors(reconcileWalletsPre.map((w) => w.address));
+        for (const { walletIndex, address } of reconcileWalletsPre) {
+          prefetchedMempoolSnapshots.set(walletIndex, snapshots.get(address) ?? {});
+        }
+      } catch (_e) {
+        for (const { walletIndex } of reconcileWalletsPre) prefetchedMempoolSnapshots.set(walletIndex, null);
+      }
     }
 
     // ---------------------------------------------------------------------------

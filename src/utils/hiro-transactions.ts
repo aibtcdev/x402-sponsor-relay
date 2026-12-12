@@ -73,3 +73,66 @@ export function rawTxFromV3(body: unknown): string | null {
   const raw = (body as { raw?: unknown } | null)?.raw;
   return typeof raw === "string" && raw.length > 0 ? raw : null;
 }
+
+/** Path of the v3 mempool list (replaces `/extended/v1/address/{sponsor}/mempool` for sponsor reads). */
+export const HIRO_V3_MEMPOOL_TXS_PATH = "/extended/v3/mempool/transactions";
+
+/** Default page cap for a sponsor mempool scan: 10 pages of 50 = 500 mempool txs. */
+export const MEMPOOL_SCAN_MAX_PAGES = 10;
+
+export interface SponsorMempoolScan {
+  /** Per sponsor address: its sponsored mempool txs in v1 field names, keyed by sponsor nonce. */
+  bySponsor: Map<string, Record<number, V1TxView>>;
+  /** Mempool txs read. */
+  scanned: number;
+  /** Pages read. */
+  pages: number;
+  /** True when the page cap stopped the scan with more pages left (the snapshot is partial). */
+  truncated: boolean;
+}
+
+/**
+ * Read the sponsored mempool txs of `sponsorAddresses` from `GET /extended/v3/mempool/transactions`.
+ *
+ * v3 has no route that filters the mempool by sponsor: `/v3/principals/{p}/mempool/transactions`
+ * matches sender, token-transfer recipient and contract ids, never the sponsor. So this walks the
+ * whole mempool list (cursor-paginated, 50 per page) once and keeps the txs whose
+ * `sponsor.address` is one of ours. One scan serves every wallet. A capped scan is partial, not
+ * wrong: callers act only on the nonces it found. Throws on a non-2xx page or a malformed answer.
+ */
+export async function fetchSponsorMempoolSnapshots(
+  baseUrl: string,
+  sponsorAddresses: string[],
+  init: RequestInit,
+  maxPages = MEMPOOL_SCAN_MAX_PAGES
+): Promise<SponsorMempoolScan> {
+  const bySponsor = new Map<string, Record<number, V1TxView>>();
+  for (const address of sponsorAddresses) bySponsor.set(address, {});
+  let cursor: string | null = null;
+  let scanned = 0;
+  let pages = 0;
+  while (pages < maxPages) {
+    const qs = new URLSearchParams({ limit: "50" });
+    if (cursor) qs.set("cursor", cursor);
+    const url = `${baseUrl}${HIRO_V3_MEMPOOL_TXS_PATH}?${qs.toString()}`;
+    const response = await fetch(url, init);
+    if (!response.ok) {
+      const body = await response.text().catch(() => "");
+      throw new Error(`Hiro mempool fetch failed: ${response.status} ${response.statusText} url=${url} body=${body}`);
+    }
+    const data = (await response.json()) as { results?: unknown; cursor?: { next?: unknown } | null };
+    if (!Array.isArray(data?.results)) throw new Error(`Hiro mempool answer has no results array (${url})`);
+    pages++;
+    for (const item of data.results) {
+      scanned++;
+      const tx = v1TxFromV3(item);
+      if (!tx.sponsored || tx.sponsor_address === undefined || tx.sponsor_nonce === undefined) continue;
+      const mine = bySponsor.get(tx.sponsor_address);
+      if (mine) mine[tx.sponsor_nonce] = tx;
+    }
+    const next = data.cursor?.next;
+    if (typeof next !== "string" || next.length === 0) return { bySponsor, scanned, pages, truncated: false };
+    cursor = next;
+  }
+  return { bySponsor, scanned, pages, truncated: true };
+}

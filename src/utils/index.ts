@@ -14,8 +14,16 @@ export {
   v1TransactionsFromV3,
 } from "./hiro-principals";
 export type { V1NonceFields, V1TxFields } from "./hiro-principals";
-export { hiroRawTxPath, hiroTxPath, rawTxFromV3, v1TxFromV3 } from "./hiro-transactions";
-export type { V1TxView } from "./hiro-transactions";
+export {
+  HIRO_V3_MEMPOOL_TXS_PATH,
+  MEMPOOL_SCAN_MAX_PAGES,
+  fetchSponsorMempoolSnapshots,
+  hiroRawTxPath,
+  hiroTxPath,
+  rawTxFromV3,
+  v1TxFromV3,
+} from "./hiro-transactions";
+export type { SponsorMempoolScan, V1TxView } from "./hiro-transactions";
 export { createWorkerLogger, isLogsRPC } from "./logger";
 export { shouldEmitLog } from "./log-sampling";
 export {
