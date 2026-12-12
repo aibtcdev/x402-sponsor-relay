@@ -1452,7 +1452,7 @@ Do NOT retry:
 
 Do retry (after verifying nonces):
 - 422 BROADCAST_REJECTED — inspect the details field, correct the transaction, and resubmit
-- 422 CLIENT_BAD_NONCE — verify your account nonce via the Stacks API (GET /extended/v1/address/{addr}/nonces), re-sign with the correct nonce, and resubmit
+- 422 CLIENT_BAD_NONCE — verify your account nonce via the Stacks API (GET /extended/v3/principals/{addr}/nonces), re-sign with the correct nonce, and resubmit
 - 400 SENDER_NONCE_GAP — verify your account nonce, then submit the missing nonces listed in the response to unblock dispatch
 - 409 CLIENT_NONCE_CONFLICT — sender nonce conflict; wait for any pending mempool tx. Retrying the same payment: resend the same signed hex. A different payment: re-sign at the next nonce
 - 409 NONCE_CONFLICT — relay sponsor nonce conflict; rebuild and resubmit a new transaction
@@ -1987,10 +1987,10 @@ Always read payTo and amount from the server's 402 response or GET /supported �
 Key constraints:
 - Use standard auth (do not set sponsored: true) and set a non-zero fee.
   See GET /fees for current estimates.
-- Use the correct nonce for your account. Fetch from GET /extended/v1/address/{addr}/nonces.
+- Use the correct nonce for your account. Fetch from GET /extended/v3/principals/{addr}/nonces.
 
-Nonce lookup: GET https://api.testnet.hiro.so/extended/v1/address/{addr}/nonces
-Use: possible_next_nonce from the response.
+Nonce lookup: GET https://api.testnet.hiro.so/extended/v3/principals/{addr}/nonces
+Use: next_nonce from the response (possible_next_nonce on the retiring v1 route).
 
 ## Step 2: POST /settle
 

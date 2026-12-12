@@ -19,7 +19,15 @@ import type {
   RunDispatchResult,
 } from "../types";
 import { shouldEmitLog } from "../utils/log-sampling";
-import { getHiroBaseUrl, getHiroHeaders } from "../utils";
+import {
+  getHiroBaseUrl,
+  getHiroHeaders,
+  HIRO_V3_MAX_PAGE,
+  hiroNoncesPath,
+  hiroTransactionsPath,
+  v1NoncesFromV3,
+  v1TransactionsFromV3,
+} from "../utils";
 import {
   getPaymentRecord,
   inferReplacementTerminalReason,
@@ -143,7 +151,8 @@ interface WalletFeeStats {
 }
 
 /**
- * Full response from Hiro GET /extended/v1/address/{addr}/nonces
+ * Hiro nonce state in the v1 field names. Read from GET /extended/v3/principals/{addr}/nonces
+ * and mapped back by v1NoncesFromV3().
  */
 interface HiroNonceInfo {
   /** Last confirmed nonce for this address (null if no confirmed txs yet) */
@@ -1407,8 +1416,8 @@ export class NonceDO {
 
   /**
    * Look up the on-chain txid for a confirmed sender nonce.
-   * Queries Hiro GET /extended/v1/address/{sender}/transactions and finds the tx
-   * matching the given nonce. Returns {txId, txStatus} on success, null on any error.
+   * Queries Hiro GET /extended/v3/principals/{sender}/transactions (newest 50) and finds the
+   * tx the sender sent with the given nonce. Returns {txId, txStatus} on success, null on any error.
    *
    * Used by the replay-buffer evict-on-confirmed path (#403) to wire the txid_map entry
    * so healers (chainhook / confirm-reconcile) can finalize the payment record.
@@ -1423,15 +1432,14 @@ export class NonceDO {
     try {
       const base = getHiroBaseUrl(this.env.STACKS_NETWORK ?? "testnet");
       const headers = getHiroHeaders(this.env.HIRO_API_KEY);
-      const url = `${base}/extended/v1/address/${senderAddress}/transactions?limit=50`;
+      const url = `${base}${hiroTransactionsPath(senderAddress)}?limit=${HIRO_V3_MAX_PAGE}`;
       const response = await fetch(url, { headers, signal: AbortSignal.timeout(10_000) });
       if (!response.ok) return null;
-      const json = (await response.json()) as {
-        results?: Array<{ tx_id: string; tx_status: string; nonce: number }>;
-      };
-      const results = json?.results;
-      if (!Array.isArray(results)) return null;
-      const match = results.find((tx) => tx.nonce === senderNonce);
+      const results = v1TransactionsFromV3(await response.json());
+      if (!results) return null;
+      // The history also lists txs that only touch the sender (incoming transfers); their
+      // nonce is another account's, so match on the sender too.
+      const match = results.find((tx) => tx.sender_address === senderAddress && tx.nonce === senderNonce);
       if (!match) return null;
       return { txId: match.tx_id, txStatus: match.tx_status };
     } catch {
@@ -2714,6 +2722,10 @@ export class NonceDO {
     // principal appears as sender OR sponsor. Required because sponsored txs have
     // the user (not the relay) as origin sender, so ?sender_address=<sponsor> on
     // /extended/v1/tx/mempool would miss them entirely.
+    // Still v1: its v3 replacement, /extended/v3/principals/{p}/mempool/transactions, matches
+    // only sender, token-transfer recipient and contract ids, never the sponsor, so it would
+    // return none of these txs. When Hiro answers this route with an error (429 "Please update
+    // to new endpoint"), the throw below makes callers skip the snapshot (fail-open).
     const url = `${base}/extended/v1/address/${encodeURIComponent(sponsorAddress)}/mempool?limit=50&offset=0`;
     const response = await fetch(url, {
       headers,
@@ -4097,7 +4109,7 @@ export class NonceDO {
   }
 
   private async fetchNonceInfo(sponsorAddress: string): Promise<HiroNonceInfo> {
-    const url = `${getHiroBaseUrl(this.env.STACKS_NETWORK)}/extended/v1/address/${sponsorAddress}/nonces`;
+    const url = `${getHiroBaseUrl(this.env.STACKS_NETWORK)}${hiroNoncesPath(sponsorAddress)}`;
     const headers = getHiroHeaders(this.env.HIRO_API_KEY);
     const response = await fetch(url, {
       headers,
@@ -4108,26 +4120,12 @@ export class NonceDO {
       throw new Error(`Hiro nonce endpoint responded with ${response.status}`);
     }
 
-    const data = (await response.json()) as Partial<HiroNonceInfo>;
-    if (typeof data?.possible_next_nonce !== "number") {
+    const data = v1NoncesFromV3(await response.json());
+    if (typeof data.possible_next_nonce !== "number") {
       throw new Error("Hiro nonce response missing possible_next_nonce");
     }
 
-    return {
-      last_executed_tx_nonce: typeof data.last_executed_tx_nonce === "number"
-        ? data.last_executed_tx_nonce
-        : null,
-      last_mempool_tx_nonce: typeof data.last_mempool_tx_nonce === "number"
-        ? data.last_mempool_tx_nonce
-        : null,
-      possible_next_nonce: data.possible_next_nonce,
-      detected_missing_nonces: Array.isArray(data.detected_missing_nonces)
-        ? data.detected_missing_nonces
-        : [],
-      detected_mempool_nonces: Array.isArray(data.detected_mempool_nonces)
-        ? data.detected_mempool_nonces
-        : [],
-    };
+    return { ...data, possible_next_nonce: data.possible_next_nonce };
   }
 
   /**

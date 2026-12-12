@@ -323,14 +323,14 @@ describe("submitPayment duplicate reuse", () => {
     const queueSend = vi.fn(async () => {});
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) =>
       String(input).includes("/balances")
-        ? new Response(JSON.stringify({ stx: { balance: "1000000", locked: "0" } }), { status: 200 })
+        ? new Response(JSON.stringify({ balance: "1000000", available: "1000000", locked: null, mempool: null }), { status: 200 })
         : String(input).includes("/v2/accounts/")
         // payment sponsor balance (Clarity-encoded): 1,000 STX
         ? new Response(JSON.stringify({ balance: "0x0000000000000000000000003b9aca00", locked: "0x0", nonce: 0 }), { status: 200 })
         : new Response(JSON.stringify({
-            last_executed_tx_nonce: 25,
-            possible_next_nonce: 26,
-            detected_missing_nonces: [],
+            next_nonce: 26,
+            last_confirmed_nonce: 25,
+            mempool: { last_nonce: null, pending_nonces: [], missing_nonces: [] },
           }), { status: 200 })
     );
 

@@ -145,8 +145,8 @@ You can also query the Stacks API directly. Hiro's `dropped_replace_by_fee` stat
 ### Account nonce
 
 ```typescript
-const r = await fetch(`https://api.testnet.hiro.so/extended/v1/address/${addr}/nonces`);
-const { possible_next_nonce } = await r.json();
+const r = await fetch(`https://api.testnet.hiro.so/extended/v3/principals/${addr}/nonces`);
+const { next_nonce } = await r.json(); // `possible_next_nonce` on the retiring v1 route
 ```
 
 ---
@@ -171,7 +171,7 @@ HTTP status: `/verify` always answers HTTP 200. `/settle` answers HTTP 200 for e
 | `payment_identifier_conflict` | both | HTTP 409: same payment-identifier used with a different payload |
 | `unexpected_verify_error` | `/verify` | Internal error; retry |
 | `client_insufficient_funds` | `/settle` | Wallet cannot cover the transfer plus fee; top up, then re-sign |
-| `client_bad_nonce` | `/settle` | Nonce is stale; fetch `possible_next_nonce` and re-sign |
+| `client_bad_nonce` | `/settle` | Nonce is stale; fetch `next_nonce` and re-sign |
 | `signature_validation_failed` | `/settle` | Wrong network, wrong key, or corrupted bytes; rebuild and re-sign |
 | `conflicting_nonce` | `/settle` | A transaction with this nonce is already in the mempool. If it is this same payment, wait — do not re-sign at a new nonce |
 | `broadcast_failed` | `/settle` | Transient node/network failure; retry with backoff by resending the **same signed hex** |
@@ -224,7 +224,7 @@ Errors use the shape `{ success: false, requestId, error, code, details?, retrya
 | `INVALID_TRANSACTION` | 400 | false | Tx is invalid; rebuild it |
 | `NOT_SPONSORED` | 400 | false | `/sponsor` needs `sponsored: true` |
 | `SENDER_NONCE_GAP` | 400 | false | Your nonce is ahead of the chain; submit the missing nonces first |
-| `CLIENT_BAD_NONCE` | 422 | true | Nonce already used; fetch `possible_next_nonce`, re-sign, resubmit |
+| `CLIENT_BAD_NONCE` | 422 | true | Nonce already used; fetch `next_nonce`, re-sign, resubmit |
 | `CLIENT_INSUFFICIENT_FUNDS` | 422 | false | Wallet cannot cover the transfer; top up, then re-sign |
 | `SIGNATURE_VALIDATION_FAILED` | 422 | false | Wrong network, wrong key, or corrupted bytes; rebuild and re-sign |
 | `BROADCAST_REJECTED` | 422 | true | Node rejected the tx for another client reason; inspect `details`, correct, resubmit |
@@ -322,6 +322,6 @@ SIP-018 domain (for the optional `/sponsor` auth): `name="x402-sponsor-relay"`, 
 | `invalid_transaction_state` on `/settle` with a tx that passed `/verify` | Tx built with `sponsored: true`, fee 0 | Build a standard tx with a non-zero fee |
 | `recipient_mismatch` | Tx recipient differs from `payTo` | Use `payTo` exactly as given in the 402 response |
 | `unsupported_scheme` | Token in tx differs from `asset` | Transfer the asset the server asked for |
-| `client_bad_nonce` / `CLIENT_BAD_NONCE` | Stale nonce | Fetch `possible_next_nonce` and re-sign |
+| `client_bad_nonce` / `CLIENT_BAD_NONCE` | Stale nonce | Fetch `next_nonce` and re-sign |
 | Paid twice | Re-signed the same payment at a new nonce after a timeout or error | Resend the same signed hex; if you must rebuild, keep the same nonce |
 | `payment_identifier_conflict` | Reused an id with a rebuilt tx | Resend the original hex, or use a new id for a genuinely new payment |

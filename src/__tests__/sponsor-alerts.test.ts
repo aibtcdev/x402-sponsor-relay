@@ -75,7 +75,7 @@ describe("checkSponsorAlerts", () => {
         telegram.push(JSON.parse(String(init?.body)).text);
         return Response.json({ ok: true });
       }
-      return Response.json({ balance: "2500000", locked: "0" });
+      return Response.json({ balance: "2500000", available: "2500000", locked: null, mempool: null });
     });
     const kv = new MemoryKV();
 

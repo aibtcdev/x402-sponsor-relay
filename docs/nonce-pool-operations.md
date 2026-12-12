@@ -255,7 +255,7 @@ With `SPONSOR_WALLET_COUNT=10` and `CHAINING_LIMIT=20`:
 
 ### Scaling up wallet count
 
-1. **Verify wallets are funded:** All derived addresses (indices 0..N-1) need STX for fees. Check with `curl https://api.hiro.so/extended/v1/address/{addr}/balances`.
+1. **Verify wallets are funded:** All derived addresses (indices 0..N-1) need STX for fees. Check with `curl https://api.hiro.so/extended/v3/principals/{addr}/balances/stx`.
 
 2. **Update `SPONSOR_WALLET_COUNT` in `wrangler.jsonc`:**
    ```jsonc

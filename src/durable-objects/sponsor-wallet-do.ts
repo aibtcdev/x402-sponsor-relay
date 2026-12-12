@@ -7,7 +7,7 @@ import {
 import { STACKS_MAINNET, STACKS_TESTNET } from "@stacks/network";
 import type { BroadcastOnlyResult, Env, Logger } from "../types";
 import { SettlementService } from "../services/settlement";
-import { getHiroBaseUrl, getHiroHeaders, stripHexPrefix } from "../utils";
+import { getHiroBaseUrl, getHiroHeaders, hiroNoncesPath, stripHexPrefix, v1NoncesFromV3 } from "../utils";
 import { createWorkerLogger } from "../utils/logger";
 
 const HIRO_NONCE_TIMEOUT_MS = 10_000;
@@ -396,12 +396,12 @@ function noSentStore(): SentStore {
 }
 
 async function fetchHiroNonces(env: Env, address: string): Promise<HiroNonces> {
-  const res = await fetch(`${getHiroBaseUrl(env.STACKS_NETWORK)}/extended/v1/address/${address}/nonces`, {
+  const res = await fetch(`${getHiroBaseUrl(env.STACKS_NETWORK)}${hiroNoncesPath(address)}`, {
     headers: getHiroHeaders(env.HIRO_API_KEY),
     signal: AbortSignal.timeout(HIRO_NONCE_TIMEOUT_MS),
   });
   if (!res.ok) throw new Error(`Hiro nonces responded ${res.status}`);
-  const data = (await res.json()) as Partial<HiroNonces>;
+  const data = v1NoncesFromV3(await res.json());
   if (typeof data.possible_next_nonce !== "number") throw new Error("Hiro nonces missing possible_next_nonce");
   return {
     possible_next_nonce: data.possible_next_nonce,

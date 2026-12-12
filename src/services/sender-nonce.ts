@@ -10,7 +10,7 @@
  * during normal operation. Cold cache (first-time sender) does one Hiro query.
  */
 
-import { getHiroBaseUrl, getHiroHeaders } from "../utils";
+import { getHiroBaseUrl, getHiroHeaders, hiroNoncesPath, v1NoncesFromV3 } from "../utils";
 
 // KV key prefix and TTL
 const SENDER_NONCE_KEY_PREFIX = "sender_nonce:";
@@ -148,7 +148,7 @@ export function hiroNonceUrl(
   network: "mainnet" | "testnet" = "mainnet"
 ): string {
   const base = getHiroBaseUrl(network);
-  return `${base}/extended/v1/address/${address}/nonces`;
+  return `${base}${hiroNoncesPath(address)}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -307,7 +307,7 @@ export async function seedSenderNonceFromHiro(
   hiroApiKey?: string
 ): Promise<SenderNonceCache | null> {
   const baseUrl = getHiroBaseUrl(network);
-  const url = `${baseUrl}/extended/v1/address/${senderAddress}/nonces`;
+  const url = `${baseUrl}${hiroNoncesPath(senderAddress)}`;
   const headers = getHiroHeaders(hiroApiKey);
 
   const controller = new AbortController();
@@ -321,11 +321,9 @@ export async function seedSenderNonceFromHiro(
 
     if (!res.ok) return null;
 
-    const data = (await res.json()) as {
-      last_executed_tx_nonce: number | null;
-      possible_next_nonce: number;
-      detected_missing_nonces?: number[];
-    };
+    const data = v1NoncesFromV3(await res.json());
+    // An answer without a next nonce would seed NaN into the cache and disable the stale/gap checks.
+    if (data.possible_next_nonce === undefined) return null;
 
     const existing = await getCache(kv, signerHash);
     const lastConfirmed = Math.max(

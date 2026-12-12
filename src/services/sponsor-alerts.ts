@@ -1,7 +1,7 @@
 import { getAddressFromPrivateKey } from "@stacks/transactions";
 import { STACKS_MAINNET, STACKS_TESTNET } from "@stacks/network";
 import type { Env, Logger } from "../types";
-import { getHiroBaseUrl, getHiroHeaders } from "../utils";
+import { getHiroBaseUrl, getHiroHeaders, hiroStxBalancePath, v1StxFromV3 } from "../utils";
 import { DEFAULT_DAILY_BUDGET_USTX } from "../durable-objects/sponsor-wallet-do";
 
 /** Alert when the payment sponsor's balance drops below this (µSTX) — override with SPONSOR_ALERT_MIN_USTX */
@@ -95,12 +95,13 @@ export async function checkSponsorAlerts(env: Env, logger: Logger): Promise<void
   const network = env.STACKS_NETWORK === "mainnet" ? STACKS_MAINNET : STACKS_TESTNET;
   const address = getAddressFromPrivateKey(key, network);
 
-  const balRes = await fetch(`${getHiroBaseUrl(env.STACKS_NETWORK)}/extended/v1/address/${address}/stx`, {
+  const balRes = await fetch(`${getHiroBaseUrl(env.STACKS_NETWORK)}${hiroStxBalancePath(address)}`, {
     headers: getHiroHeaders(env.HIRO_API_KEY),
     signal: AbortSignal.timeout(10_000),
   });
   if (!balRes.ok) throw new Error(`Hiro balance responded ${balRes.status}`);
-  const bal = (await balRes.json()) as { balance: string; locked?: string };
+  const bal = v1StxFromV3(await balRes.json());
+  if (!bal) throw new Error("Hiro balance answer has no balance");
 
   const ns = env.SPONSOR_WALLET_DO;
   const budgetRes = await ns.get(ns.idFromName("sponsor")).fetch("https://sponsor-wallet/budget", { method: "GET" });
