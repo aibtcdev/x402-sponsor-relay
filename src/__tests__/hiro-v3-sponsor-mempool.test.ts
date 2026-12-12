@@ -21,10 +21,13 @@ const NOT_SPONSORING = "SP3F6ZPHAR5D0YT0CTPJST7H3NBZ43A5FW226FMYP";
 const BASE = "https://api.hiro.so";
 
 /** Fake Hiro: serves the recorded mempool in pages of `size`, cursor = next start index. */
-function serveMempool(size: number) {
+function serveMempool(size: number, delayMs = 0) {
   const calls: string[] = [];
-  vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+  const signals: AbortSignal[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
     calls.push(url);
+    if (init?.signal) signals.push(init.signal);
+    if (delayMs) await new Promise((r) => setTimeout(r, delayMs));
     const u = new URL(url);
     expect(u.pathname).toBe(HIRO_V3_MEMPOOL_TXS_PATH);
     const start = Number(u.searchParams.get("cursor") ?? "0");
@@ -32,7 +35,7 @@ function serveMempool(size: number) {
     const next = start + size < page.results.length ? String(start + size) : null;
     return new Response(JSON.stringify({ total: page.results.length, results, cursor: { next } }), { status: 200 });
   }));
-  return calls;
+  return Object.assign(calls, { signals });
 }
 
 const sponsoredBy = (address: string) =>
@@ -76,9 +79,33 @@ describe("fetchSponsorMempoolSnapshots", () => {
 
   it("stops at the page cap and reports the snapshot as truncated", async () => {
     const calls = serveMempool(5);
-    const scan = await fetchSponsorMempoolSnapshots(BASE, [SPONSOR_A], {}, 2);
+    const scan = await fetchSponsorMempoolSnapshots(BASE, [SPONSOR_A], {}, { maxPages: 2 });
     expect(calls.length).toBe(2);
     expect(scan).toMatchObject({ pages: 2, scanned: 10, truncated: true });
+  });
+
+  it("reads the mempool oldest first, so a capped scan leaves out only the newest txs", async () => {
+    const calls = serveMempool(50);
+    await fetchSponsorMempoolSnapshots(BASE, [SPONSOR_A], {});
+    expect(new URL(calls[0]).searchParams.get("order")).toBe("asc");
+  });
+
+  it("gives every page its own timeout signal", async () => {
+    const calls = serveMempool(7);
+    await fetchSponsorMempoolSnapshots(BASE, [SPONSOR_A], {});
+    expect(calls.signals.length).toBe(calls.length);
+    expect(new Set(calls.signals).size).toBe(calls.length);
+    expect(calls.signals.every((sig) => !sig.aborted)).toBe(true);
+  });
+
+  it("stops at the time budget and returns what it read instead of throwing", async () => {
+    const calls = serveMempool(5, 30);
+    const scan = await fetchSponsorMempoolSnapshots(BASE, [SPONSOR_A], {}, { budgetMs: 50 });
+    expect(scan.truncated).toBe(true);
+    expect(scan.pages).toBeGreaterThanOrEqual(1);
+    expect(scan.pages).toBeLessThan(Math.ceil(page.results.length / 5));
+    expect(calls.length).toBe(scan.pages);
+    expect(scan.total).toBe(page.results.length);
   });
 
   it("throws on a non-2xx page so the alarm skips the snapshot (fail-open)", async () => {

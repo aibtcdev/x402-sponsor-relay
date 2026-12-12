@@ -696,6 +696,8 @@ function extractOriginSignature(tx: StacksTransactionWire): string | null {
 const HIRO_NONCE_CACHE_TTL_MS = 30 * 1000;
 /** Timeout for Hiro nonce info fetch requests (ms) */
 const HIRO_NONCE_FETCH_TIMEOUT_MS = 10000;
+/** Minimum interval between mempool_snapshot_truncated warnings from one NonceDO instance. */
+const MEMPOOL_TRUNCATED_LOG_INTERVAL_MS = 10 * 60 * 1000;
 
 export class NonceDO {
   private readonly sql: DurableObjectStorage["sql"];
@@ -703,6 +705,8 @@ export class NonceDO {
   private readonly env: Env;
   /** Per-wallet cache of Hiro possible_next_nonce to avoid redundant API calls */
   private readonly hiroNonceCache = new Map<number, { value: number; expiresAt: number }>();
+  /** When mempool_snapshot_truncated was last logged (rate limit; 0 = never). */
+  private lastMempoolTruncatedLogAt = 0;
 
   /**
    * Monotonic chain frontier per wallet — the highest `possible_next_nonce` ever
@@ -2716,7 +2720,8 @@ export class NonceDO {
    * One scan of GET /extended/v3/mempool/transactions per alarm cycle serves every wallet:
    * v3 has no route that filters the mempool by sponsor (the v1 address/mempool route did),
    * so the scan keeps the txs whose sponsor is one of ours (fetchSponsorMempoolSnapshots).
-   * A scan cut short by the page cap is logged and still used: reconcile() acts only on
+   * The scan reads oldest first, so a scan cut short by the page cap or time budget leaves out
+   * only the newest txs. It is logged (rate-limited) and still used: reconcile() acts only on
    * nonces present in the map, so a missing nonce is never classified as dropped.
    *
    * Throws on HTTP/network error — callers must wrap in try/catch and fail-open.
@@ -2726,15 +2731,18 @@ export class NonceDO {
   ): Promise<Map<string, Record<number, HiroSponsorTxView>>> {
     const base = getHiroBaseUrl(this.env.STACKS_NETWORK ?? "testnet");
     const headers = getHiroHeaders(this.env.HIRO_API_KEY);
-    const scan = await fetchSponsorMempoolSnapshots(base, sponsorAddresses, {
-      headers,
-      signal: AbortSignal.timeout(HIRO_NONCE_FETCH_TIMEOUT_MS),
+    const scan = await fetchSponsorMempoolSnapshots(base, sponsorAddresses, headers, {
+      pageTimeoutMs: HIRO_NONCE_FETCH_TIMEOUT_MS,
     });
-    if (scan.truncated) {
+    // A truncated scan is still usable (oldest txs first); warn at most once per interval so a
+    // persistently large mempool does not log on every alarm.
+    if (scan.truncated && Date.now() - this.lastMempoolTruncatedLogAt >= MEMPOOL_TRUNCATED_LOG_INTERVAL_MS) {
+      this.lastMempoolTruncatedLogAt = Date.now();
       this.log("warn", "mempool_snapshot_truncated", {
-        sponsorAddresses,
+        wallets: sponsorAddresses.length,
         pages: scan.pages,
         scanned: scan.scanned,
+        mempoolTotal: scan.total,
       });
     }
     const out = new Map<string, Record<number, HiroSponsorTxView>>();
