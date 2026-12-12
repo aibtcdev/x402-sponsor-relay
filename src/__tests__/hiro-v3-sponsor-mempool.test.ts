@@ -133,6 +133,21 @@ describe("fetchSponsorMempoolSnapshots", () => {
     expect(scan).toMatchObject({ pages: 1, scanned: 5, truncated: true });
   });
 
+  it.each([
+    ["a 429", () => new Response("Please update to new endpoint", { status: 429 })],
+    ["a 503", () => new Response("unavailable", { status: 503 })],
+    ["a body without results", () => new Response(JSON.stringify({ error: "x" }), { status: 200 })],
+  ])("returns what it read when a later page fails with %s", async (_label, failure) => {
+    let n = 0;
+    vi.stubGlobal("fetch", vi.fn(async () =>
+      n++ === 0
+        ? new Response(JSON.stringify({ total: 34, results: page.results.slice(0, 5), cursor: { next: "5" } }), { status: 200 })
+        : failure()
+    ));
+    const scan = await fetchSponsorMempoolSnapshots(BASE, [SPONSOR_A], {});
+    expect(scan).toMatchObject({ pages: 1, scanned: 5, truncated: true });
+  });
+
   it("still throws when the first page times out (nothing read)", async () => {
     vi.stubGlobal("fetch", vi.fn((_url: string, init?: RequestInit) =>
       new Promise<Response>((_, reject) => init?.signal?.addEventListener("abort", () => reject(init.signal!.reason)))
