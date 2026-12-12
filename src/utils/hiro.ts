@@ -16,11 +16,13 @@ export function getHiroBaseUrl(network: "mainnet" | "testnet"): string {
 
 /**
  * Build headers for Hiro API requests, including optional API key.
+ * Hiro reads the key from `x-api-key` (https://docs.hiro.so/resources/guides/api-keys);
+ * any other header name is ignored and the request runs at the anonymous rate limit.
  */
 export function getHiroHeaders(apiKey?: string): Record<string, string> {
   const headers: Record<string, string> = {};
   if (apiKey) {
-    headers["x-hiro-api-key"] = apiKey;
+    headers["x-api-key"] = apiKey;
   }
   return headers;
 }
