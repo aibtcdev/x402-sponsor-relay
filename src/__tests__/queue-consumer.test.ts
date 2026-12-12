@@ -166,7 +166,7 @@ describe("queue consumer (payment sponsor via SponsorWalletDO)", () => {
     }));
     mocks.fetch
       .mockResolvedValueOnce({ ok: true, json: async () => ({ results: [{ tx_id: "0xlanded", tx_status: "success", nonce: 93, sender_address: "SP3TVWSTALE00000000000000000000000000000" }] }) })
-      .mockResolvedValueOnce({ ok: true, json: async () => ({ raw_tx: "0xbeef" }) });
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ raw: "0xbeef" }) });
     const message = createMessage({
       paymentId: "pay_stale", txHex: "pay_stale_tx", network: "testnet", attempt: 1,
       settle: { expectedRecipient: "SP3RECIPIENT000000000000000000000000000", minAmount: "1000" },

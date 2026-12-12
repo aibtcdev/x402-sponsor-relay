@@ -24,9 +24,13 @@ import {
   getHiroHeaders,
   HIRO_V3_MAX_PAGE,
   hiroNoncesPath,
+  hiroRawTxPath,
   hiroTransactionsPath,
+  hiroTxPath,
+  rawTxFromV3,
   v1NoncesFromV3,
   v1TransactionsFromV3,
+  v1TxFromV3,
 } from "../utils";
 import {
   getPaymentRecord,
@@ -1451,7 +1455,7 @@ export class NonceDO {
    * Fetch the raw hex of an on-chain transaction from Hiro.
    *
    * Mirrors the fetchOnChainRawTx helper in queue-consumer.ts.
-   * Uses GET /extended/v1/tx/{txId}/raw → { raw_tx: "0x..." }.
+   * Uses GET /extended/v3/transactions/{txId}/raw → { raw: "0x..." }.
    * Returns bare hex (0x prefix stripped) on success, null on any error or timeout.
    *
    * Fail-safe: never throws.
@@ -1460,12 +1464,11 @@ export class NonceDO {
     try {
       const base = getHiroBaseUrl(this.env.STACKS_NETWORK ?? "testnet");
       const headers = getHiroHeaders(this.env.HIRO_API_KEY);
-      const url = `${base}/extended/v1/tx/${txId}/raw`;
+      const url = `${base}${hiroRawTxPath(txId)}`;
       const response = await fetch(url, { headers, signal: AbortSignal.timeout(HIRO_NONCE_FETCH_TIMEOUT_MS) });
       if (!response.ok) return null;
-      const json = (await response.json()) as { raw_tx?: string };
-      const rawTx = json?.raw_tx;
-      if (typeof rawTx !== "string" || rawTx.length === 0) return null;
+      const rawTx = rawTxFromV3(await response.json());
+      if (!rawTx) return null;
       // Strip 0x prefix so callers can pass directly to deserializeTransaction
       return rawTx.startsWith("0x") ? rawTx.slice(2) : rawTx;
     } catch {
@@ -2642,7 +2645,7 @@ export class NonceDO {
    * Strategy:
    * - Look up txid from nonce_intents for (walletIndex, sponsorNonce).
    * - If no txid: return null (no known tx to look up — occupant untraceable).
-   * - GET /extended/v1/tx/{txid} from Hiro → parse and validate as HiroSponsorTxView.
+   * - GET /extended/v3/transactions/{txid} from Hiro, mapped to v1 names → validate as HiroSponsorTxView.
    * - If not OK or parse fails: return null (fail-open).
    *
    * Phase 3: replaces fetchOccupantFee(). Downstream callers use the full identity fields
@@ -2684,7 +2687,7 @@ export class NonceDO {
     const headers = getHiroHeaders(this.env.HIRO_API_KEY);
     let response: Response;
     try {
-      response = await fetch(`${base}/extended/v1/tx/${txid}`, {
+      response = await fetch(`${base}${hiroTxPath(txid)}`, {
         headers,
         signal: AbortSignal.timeout(HIRO_NONCE_FETCH_TIMEOUT_MS),
       });
@@ -2695,7 +2698,7 @@ export class NonceDO {
     if (!response.ok) return { tx: null, reason: "hiro_error" };
 
     try {
-      const data = await response.json();
+      const data = v1TxFromV3(await response.json());
       const parsed = HiroSponsorTxViewSchema.safeParse(data);
       if (!parsed.success) return { tx: null, reason: "not_found" };
       return { tx: parsed.data, reason: "found" };
@@ -5883,13 +5886,12 @@ export class NonceDO {
     const base = getHiroBaseUrl(this.env.STACKS_NETWORK ?? "testnet");
     const headers = getHiroHeaders(this.env.HIRO_API_KEY);
     try {
-      const response = await fetch(`${base}/extended/v1/tx/${txid}`, {
+      const response = await fetch(`${base}${hiroTxPath(txid)}`, {
         headers,
         signal: AbortSignal.timeout(HIRO_NONCE_FETCH_TIMEOUT_MS),
       });
       if (!response.ok) return null;
-      const data = (await response.json()) as Record<string, unknown>;
-      return typeof data.tx_status === "string" ? data.tx_status : null;
+      return v1TxFromV3(await response.json()).tx_status ?? null;
     } catch {
       return null;
     }

@@ -100,11 +100,11 @@ function hiroTxResponse(
   };
 }
 
-/** Build a minimal Hiro raw-tx API response */
+/** Build a minimal Hiro v3 raw-tx API response ({ raw }) */
 function hiroRawTxResponse(rawHex: string) {
   return {
     ok: true,
-    json: async () => ({ raw_tx: `0x${rawHex}` }),
+    json: async () => ({ raw: `0x${rawHex}` }),
   };
 }
 

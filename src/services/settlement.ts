@@ -24,7 +24,7 @@ import type {
   BroadcastOnlyResult,
   TxStatusRecord,
 } from "../types";
-import { getHiroBaseUrl, getHiroHeaders, getBroadcastTargets, NONCE_CONFLICT_REASONS, CLIENT_REJECTION_REASONS, stripHexPrefix } from "../utils";
+import { getHiroBaseUrl, getHiroHeaders, getBroadcastTargets, hiroTxPath, v1TxFromV3, NONCE_CONFLICT_REASONS, CLIENT_REJECTION_REASONS, stripHexPrefix } from "../utils";
 import type { BroadcastTarget } from "../utils";
 import { parseBroadcastOutcome, decideBroadcastAction } from "../utils/broadcast-outcome";
 import type { RawBroadcastError } from "../utils/broadcast-outcome";
@@ -67,7 +67,7 @@ const STREAM_BUDGET_MS = 30_000;
 const HIRO_BROADCAST_TIMEOUT_MS = 12_000;
 /** Timeout for each Hiro poll request during confirmation polling (ms) */
 const HIRO_POLL_TIMEOUT_MS = 10_000;
-/** Timeout for liveness check against Hiro /extended/v1/tx/:txid (ms) */
+/** Timeout for liveness check against Hiro /extended/v3/transactions/:txid (ms) */
 const HIRO_LIVENESS_TIMEOUT_MS = 10_000;
 
 // Broadcast retry configuration
@@ -89,12 +89,6 @@ const TX_STATUS_KEY_PREFIX = "txstatus:";
 /** TTL for tx status records — 24 hours, long enough for callers to poll */
 const TX_STATUS_TTL_SECONDS = 86_400;
 
-/** Shape of Hiro GET /extended/v1/tx/{txid} response (subset) */
-interface HiroTxResponse {
-  tx_status?: string;
-  block_height?: number;
-  tx_id?: string;
-}
 
 /**
  * Native settlement service that replaces the external facilitator.
@@ -619,7 +613,7 @@ export class SettlementService {
   /**
    * Broadcast a pre-deserialized transaction and poll for confirmation.
    *
-   * Polls Hiro API GET /extended/v1/tx/{txid} with exponential backoff:
+   * Polls Hiro API GET /extended/v3/transactions/{txid} with exponential backoff:
    * - Initial delay: 2s, backoff factor: 1.5x, max delay: 8s
    * - Default max time: 180s (configurable via maxPollTimeMs, capped at 300s)
    * - Polling is split into POLL_RETRY_ROUNDS rounds; if a round times out,
@@ -665,7 +659,7 @@ export class SettlementService {
 
     const hiroHeaders = getHiroHeaders(this.env.HIRO_API_KEY);
     const hiroPollBaseUrl = getHiroBaseUrl(this.env.STACKS_NETWORK);
-    const pollUrl = `${hiroPollBaseUrl}/extended/v1/tx/${txid}`;
+    const pollUrl = `${hiroPollBaseUrl}${hiroTxPath(txid)}`;
     const perRoundBudgetMs = Math.floor(effectivePollTimeMs / POLL_RETRY_ROUNDS);
     const overallStartTime = Date.now();
 
@@ -1245,7 +1239,7 @@ export class SettlementService {
         if (response.ok) {
           // Successful response — reset consecutive failure counter
           consecutivePollFailures = 0;
-          const data = (await response.json()) as HiroTxResponse;
+          const data = v1TxFromV3(await response.json());
           const txStatus = data.tx_status;
 
           if (txStatus === "success") {
@@ -1369,7 +1363,7 @@ export class SettlementService {
   private async verifyTxidAlive(txid: string): Promise<boolean> {
     try {
       const hiroBaseUrl = getHiroBaseUrl(this.env.STACKS_NETWORK);
-      const url = `${hiroBaseUrl}/extended/v1/tx/${txid}`;
+      const url = `${hiroBaseUrl}${hiroTxPath(txid)}`;
 
       const response = await fetch(url, {
         headers: getHiroHeaders(this.env.HIRO_API_KEY),
@@ -1401,7 +1395,7 @@ export class SettlementService {
         return true;
       }
 
-      const data = (await response.json()) as HiroTxResponse;
+      const data = v1TxFromV3(await response.json());
       if (this.isTxAborted(data.tx_status)) {
         this.logger.debug("Txid has terminal abort status", { txid, txStatus: data.tx_status });
         return false;
@@ -1588,13 +1582,13 @@ export class SettlementService {
   async fetchHiroTxStatus(txid: string): Promise<{ txStatus: string; blockHeight?: number } | null> {
     try {
       const hiroBaseUrl = getHiroBaseUrl(this.env.STACKS_NETWORK);
-      const url = `${hiroBaseUrl}/extended/v1/tx/${txid}`;
+      const url = `${hiroBaseUrl}${hiroTxPath(txid)}`;
       const response = await fetch(url, {
         headers: getHiroHeaders(this.env.HIRO_API_KEY),
         signal: AbortSignal.timeout(HIRO_LIVENESS_TIMEOUT_MS),
       });
       if (!response.ok) return null;
-      const data = (await response.json()) as HiroTxResponse;
+      const data = v1TxFromV3(await response.json());
       return {
         txStatus: data.tx_status ?? "unknown",
         blockHeight: data.block_height,
