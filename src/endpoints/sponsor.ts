@@ -354,8 +354,6 @@ export class Sponsor extends BaseEndpoint {
       // Falls back to { tokenType: "STX", amount: "0" } on any error.
       const { tokenType: txTokenType, amount: txAmount } = extractTransferDetails(validation.transaction, c.env.STACKS_NETWORK);
 
-      await authService.recordFeeSpent(metadata.keyId, BigInt(fee));
-
       // Record successful transaction in global stats (fire-and-forget, never blocks response)
       c.executionCtx.waitUntil(
         statsService.logTransaction({
@@ -371,7 +369,8 @@ export class Sponsor extends BaseEndpoint {
         }).catch(() => {})
       );
 
-      // Also record usage for the API key (for volume tracking)
+      // Record usage for the API key: counters, volume and the fee (feesPaid,
+      // read by checkSpendingCap). The only write that books the fee.
       await authService.recordUsage(metadata.keyId, {
         success: true,
         tokenType: txTokenType,

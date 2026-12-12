@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { AuthService } from "../services/auth.js";
 
@@ -25,47 +27,49 @@ const logger = {
   child() { return logger; },
 } as unknown as ConstructorParameters<typeof AuthService>[1];
 
+function readUsage(kv: ReturnType<typeof makeKv>, keyId: string) {
+  const date = new Date().toISOString().split("T")[0];
+  return JSON.parse(kv.store.get(`usage:daily:${keyId}:${date}`)!) as {
+    feesPaid: string;
+    requests: number;
+  };
+}
+
 describe("sponsor fee accounting", () => {
   it("books one sponsored payment's fee exactly once", async () => {
     const kv = makeKv();
     const svc = new AuthService(kv as never, logger);
-    const keyId = "key-under-test";
     const fee = 1_000n;
 
-    // The two calls the /sponsor endpoint makes for a single successful
-    // sponsorship: recordFeeSpent(), then recordUsage() carrying the same fee.
-    await svc.recordFeeSpent(keyId, fee);
-    await svc.recordUsage(keyId, {
-      success: true,
-      tokenType: "STX",
-      amount: "500",
-      fee,
-    });
+    // The single call the /sponsor endpoint makes for a successful sponsorship.
+    await svc.recordUsage("key-1", { success: true, tokenType: "STX", amount: "500", fee });
 
-    const date = new Date().toISOString().split("T")[0];
-    const usage = JSON.parse(kv.store.get(`usage:daily:${keyId}:${date}`)!) as {
-      feesPaid: string;
-    };
-
-    // One payment of `fee` must consume `fee` of the daily cap, not 2x fee.
+    const usage = readUsage(kv, "key-1");
     expect(usage.feesPaid).toBe(fee.toString());
+    expect(usage.requests).toBe(1);
   });
 
-  it("still accumulates the fee once per payment across two payments", async () => {
+  it("accumulates the fee once per payment across payments", async () => {
     const kv = makeKv();
     const svc = new AuthService(kv as never, logger);
-    const keyId = "key-2";
     const fee = 750n;
 
     for (let i = 0; i < 2; i++) {
-      await svc.recordFeeSpent(keyId, fee);
-      await svc.recordUsage(keyId, { success: true, tokenType: "STX", amount: "1", fee });
+      await svc.recordUsage("key-2", { success: true, tokenType: "STX", amount: "1", fee });
     }
 
-    const date = new Date().toISOString().split("T")[0];
-    const usage = JSON.parse(kv.store.get(`usage:daily:${keyId}:${date}`)!) as {
-      feesPaid: string;
-    };
-    expect(usage.feesPaid).toBe((fee * 2n).toString());
+    expect(readUsage(kv, "key-2").feesPaid).toBe((fee * 2n).toString());
+  });
+
+  it("/sponsor books the fee in one write, not a separate fee write", () => {
+    // Two read-modify-writes of the same daily KV record let a stale read in
+    // the second write erase the fee booked by the first, so the spend cap
+    // under-counts. The endpoint must book the fee only through recordUsage.
+    const src = readFileSync(
+      fileURLToPath(new URL("../endpoints/sponsor.ts", import.meta.url)),
+      "utf8"
+    );
+    expect(src).not.toMatch(/recordFeeSpent/);
+    expect(src.match(/authService\.recordUsage\(/g)?.length).toBe(1);
   });
 });

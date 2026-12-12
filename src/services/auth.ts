@@ -305,10 +305,14 @@ export class AuthService {
     const addedVolume = BigInt(data.amount);
     usage.volume[data.tokenType] = (currentVolume + addedVolume).toString();
 
-    // `feesPaid` is owned by recordFeeSpent(): the /sponsor endpoint calls it
-    // for the fee and then calls this method for the volume counters. Adding
-    // the fee here as well charged every sponsorship twice against the daily
-    // cap (checkSpendingCap reads feesPaid).
+    // Add the fee to feesPaid (what checkSpendingCap reads). This is the only
+    // place a sponsored fee is booked: the counters and the fee go in one
+    // read-modify-write so a stale KV read cannot erase a separately written fee.
+    if (data.fee) {
+      const currentFees = BigInt(usage.feesPaid);
+      const addedFees = BigInt(data.fee);
+      usage.feesPaid = (currentFees + addedFees).toString();
+    }
 
     // Store with 90-day TTL
     await this.kv.put(dailyKey, JSON.stringify(usage), {
@@ -417,39 +421,6 @@ export class AuthService {
     }
 
     return { allowed: true, remaining };
-  }
-
-  /**
-   * Record fee spent for an API key
-   * This updates the feesPaid field in the daily usage record
-   */
-  async recordFeeSpent(keyId: string, feeAmount: bigint): Promise<void> {
-    if (!this.kv) {
-      this.logger.warn("API_KEYS_KV not configured, skipping fee recording");
-      return;
-    }
-
-    const date = new Date().toISOString().split("T")[0];
-    const dailyKey = `usage:daily:${keyId}:${date}`;
-
-    // Get existing usage or create new
-    const existing = await this.kv.get<ApiKeyUsage>(dailyKey, "json");
-    const usage: ApiKeyUsage = existing || createEmptyUsage(date);
-
-    // Add fee to total
-    const currentFees = BigInt(usage.feesPaid);
-    usage.feesPaid = (currentFees + feeAmount).toString();
-
-    // Store with 90-day TTL
-    await this.kv.put(dailyKey, JSON.stringify(usage), {
-      expirationTtl: 90 * 24 * 60 * 60,
-    });
-
-    this.logger.debug("Fee recorded for API key", {
-      keyId,
-      feeAmount: feeAmount.toString(),
-      totalToday: usage.feesPaid,
-    });
   }
 
   /**
