@@ -103,6 +103,12 @@ export interface SponsorMempoolScan {
   truncated: boolean;
 }
 
+/** True for the error a fetch rejects with when its AbortSignal.timeout fires (or it is aborted). */
+function isTimeoutError(e: unknown): boolean {
+  const name = (e as { name?: unknown } | null)?.name;
+  return name === "TimeoutError" || name === "AbortError";
+}
+
 /**
  * Read the sponsored mempool txs of `sponsorAddresses` from `GET /extended/v3/mempool/transactions`.
  *
@@ -114,7 +120,9 @@ export interface SponsorMempoolScan {
  * The list is read oldest first (`order=asc`), so when the page cap or the time budget stops the
  * scan early, what is left unread is the newest txs. Stuck txs, ghosts and old orphans, which are
  * what reconcile looks for, are read first. A partial scan is not wrong: callers act only on the
- * nonces it found. Each page has its own timeout. Throws on a non-2xx page or a malformed answer.
+ * nonces it found. Each page has its own timeout, clipped to the time left in the budget; a page
+ * after the first that times out ends the scan as truncated. Throws on a first-page failure, a
+ * non-2xx page, or a malformed answer.
  */
 export async function fetchSponsorMempoolSnapshots(
   baseUrl: string,
@@ -137,19 +145,24 @@ export async function fetchSponsorMempoolSnapshots(
     const qs = new URLSearchParams({ limit: "50", order: "asc" });
     if (cursor) qs.set("cursor", cursor);
     const url = `${baseUrl}${HIRO_V3_MEMPOOL_TXS_PATH}?${qs.toString()}`;
-    const response = await fetch(url, {
-      headers,
-      signal: AbortSignal.timeout(pages === 0 ? pageTimeoutMs : Math.min(pageTimeoutMs, remaining)),
-    });
-    if (!response.ok) {
-      const body = await response.text().catch(() => "");
-      throw new Error(`Hiro mempool fetch failed: ${response.status} ${response.statusText} url=${url} body=${body}`);
+    let response: Response;
+    let data: { results?: unknown; total?: unknown; cursor?: { next?: unknown } | null };
+    try {
+      response = await fetch(url, {
+        headers,
+        signal: AbortSignal.timeout(pages === 0 ? pageTimeoutMs : Math.min(pageTimeoutMs, remaining)),
+      });
+      if (!response.ok) {
+        const body = await response.text().catch(() => "");
+        throw new Error(`Hiro mempool fetch failed: ${response.status} ${response.statusText} url=${url} body=${body}`);
+      }
+      data = (await response.json()) as typeof data;
+    } catch (e) {
+      // A later page cut off by its timeout (or the budget) ends the scan with what was read;
+      // only a first-page failure, or a non-timeout error, fails the whole snapshot.
+      if (pages > 0 && isTimeoutError(e)) break;
+      throw e;
     }
-    const data = (await response.json()) as {
-      results?: unknown;
-      total?: unknown;
-      cursor?: { next?: unknown } | null;
-    };
     if (!Array.isArray(data?.results)) throw new Error(`Hiro mempool answer has no results array (${url})`);
     pages++;
     if (typeof data.total === "number") total = data.total;

@@ -27,7 +27,16 @@ function serveMempool(size: number, delayMs = 0) {
   vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
     calls.push(url);
     if (init?.signal) signals.push(init.signal);
-    if (delayMs) await new Promise((r) => setTimeout(r, delayMs));
+    // Honor the abort signal like a real fetch: a timeout rejects with its reason (TimeoutError).
+    if (delayMs) {
+      await new Promise<void>((resolve, reject) => {
+        const t = setTimeout(resolve, delayMs);
+        init?.signal?.addEventListener("abort", () => {
+          clearTimeout(t);
+          reject(init.signal!.reason);
+        });
+      });
+    }
     const u = new URL(url);
     expect(u.pathname).toBe(HIRO_V3_MEMPOOL_TXS_PATH);
     const start = Number(u.searchParams.get("cursor") ?? "0");
@@ -98,14 +107,39 @@ describe("fetchSponsorMempoolSnapshots", () => {
     expect(calls.signals.every((sig) => !sig.aborted)).toBe(true);
   });
 
-  it("stops at the time budget and returns what it read instead of throwing", async () => {
+  it("returns what it read when a later page is cut off by the time budget", async () => {
+    // 30 ms pages, 50 ms budget: page 2 gets a 20 ms timeout and is aborted mid-request.
     const calls = serveMempool(5, 30);
     const scan = await fetchSponsorMempoolSnapshots(BASE, [SPONSOR_A], {}, { budgetMs: 50 });
     expect(scan.truncated).toBe(true);
-    expect(scan.pages).toBeGreaterThanOrEqual(1);
-    expect(scan.pages).toBeLessThan(Math.ceil(page.results.length / 5));
-    expect(calls.length).toBe(scan.pages);
+    expect(scan.pages).toBe(1);
+    expect(calls.length).toBe(2); // page 2 was requested, then aborted
+    expect(calls.signals[1].aborted).toBe(true);
+    expect(scan.scanned).toBe(5);
     expect(scan.total).toBe(page.results.length);
+  });
+
+  it("returns what it read when a later page times out on its own page timeout", async () => {
+    let n = 0;
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+      if (n++ === 0) {
+        return new Response(JSON.stringify({ total: 34, results: page.results.slice(0, 5), cursor: { next: "5" } }), { status: 200 });
+      }
+      return new Promise<Response>((_, reject) =>
+        init?.signal?.addEventListener("abort", () => reject(init.signal!.reason))
+      );
+    }));
+    const scan = await fetchSponsorMempoolSnapshots(BASE, [SPONSOR_A], {}, { pageTimeoutMs: 20 });
+    expect(scan).toMatchObject({ pages: 1, scanned: 5, truncated: true });
+  });
+
+  it("still throws when the first page times out (nothing read)", async () => {
+    vi.stubGlobal("fetch", vi.fn((_url: string, init?: RequestInit) =>
+      new Promise<Response>((_, reject) => init?.signal?.addEventListener("abort", () => reject(init.signal!.reason)))
+    ));
+    await expect(
+      fetchSponsorMempoolSnapshots(BASE, [SPONSOR_A], {}, { pageTimeoutMs: 20 })
+    ).rejects.toMatchObject({ name: "TimeoutError" });
   });
 
   it("throws on a non-2xx page so the alarm skips the snapshot (fail-open)", async () => {
