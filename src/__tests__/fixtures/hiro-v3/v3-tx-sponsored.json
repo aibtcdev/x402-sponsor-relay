@@ -1,0 +1,44 @@
+{
+    "tx_id": "0x3c19b2352ae3fa9d8daf585dffb05094f7bcafb3443ce155f144f95556e5fd4c",
+    "sender": {
+        "address": "SP1HGSY7EYQMQVWJPEQ2WY0A9RDBCP9KVAZ2CFFWX",
+        "nonce": 269
+    },
+    "sponsor": {
+        "address": "SP3F6ZPHAR5D0YT0CTPJST7H3NBZ43A5FW226FMYP",
+        "nonce": 452
+    },
+    "fee_rate": "3000",
+    "block": {
+        "height": 9705162,
+        "hash": "0x3a8954ef49b32a0ffe54b631e4eb4b5932e5aacc35a90e7b438e722a9db82d27",
+        "index_hash": "0x32275954681d818dbf8c547881dd9b3c08cad4d38957494b41a0c77b5de2a95e",
+        "time": 1797080845,
+        "time_iso": "2026-12-12T13:07:25.000Z",
+        "tx_index": 2
+    },
+    "bitcoin_block": {
+        "height": 979816,
+        "time": 1797080148,
+        "time_iso": "2026-12-12T12:55:48.000Z"
+    },
+    "status": "success",
+    "event_count": 2,
+    "parent_block": {
+        "hash": "0xaf1d671ffb76abfeef6262ed280938faeb1b1cac8a8ff44534f39d974e484c16",
+        "index_hash": "0x92f8b44d5375ea07930084bbcda4ba88fe7856c9081235aeb2fb115c1f8d06fa"
+    },
+    "execution_cost": {
+        "read_count": 5,
+        "read_length": 4810,
+        "runtime": 7194,
+        "write_count": 2,
+        "write_length": 1
+    },
+    "vm_error": null,
+    "type": "contract_call",
+    "contract_call": {
+        "contract_id": "SM3VDXK3WZZSA84XXFKAFAF15NNZX32CTSG82JFQ4.sbtc-token",
+        "function_name": "transfer"
+    }
+}

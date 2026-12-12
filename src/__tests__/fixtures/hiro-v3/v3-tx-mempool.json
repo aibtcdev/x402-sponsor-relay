@@ -1,0 +1,23 @@
+{
+    "tx_id": "0x979269eab4276a1404ebbaa9035383e919492792cad58a791ca4a06574385311",
+    "sender": {
+        "address": "SP3XXK8BG5X7CRH7W07RRJK3JZJXJ799WX3Y0SMCR",
+        "nonce": 3791732
+    },
+    "sponsor": null,
+    "fee_rate": "180",
+    "receipt_time": 1797091955,
+    "receipt_time_iso": "2026-12-12T16:12:35.000Z",
+    "receipt_block_height": 9706108,
+    "status": "pending",
+    "replaced_by_tx_id": null,
+    "type": "token_transfer",
+    "token_transfer": {
+        "recipient": "SP3SBQ9PZEMBNBAWTR7FRPE3XK0EFW9JWVX4G80S2",
+        "amount": "1",
+        "memo": {
+            "hex": "0x00000000000000000000000000000000000000000000000000000000000000000000",
+            "repr": ""
+        }
+    }
+}

@@ -21,7 +21,7 @@
 
 import { deserializeTransaction } from "@stacks/transactions";
 import type { Env, Logger } from "./types";
-import { createWorkerLogger, emitPaymentLifecycleEvent, getHiroBaseUrl, getHiroHeaders } from "./utils";
+import { createWorkerLogger, emitPaymentLifecycleEvent, getHiroBaseUrl, getHiroHeaders, hiroRawTxPath, rawTxFromV3 } from "./utils";
 import {
   getPaymentRecord,
   putPaymentRecord,
@@ -112,7 +112,7 @@ async function lookupTxByAddressNonce(
 /**
  * Fetch the raw hex of an on-chain transaction from Hiro.
  *
- * Uses GET /extended/v1/tx/{txId}/raw which returns { raw_tx: "0x..." }.
+ * Uses GET /extended/v3/transactions/{txId}/raw which returns { raw: "0x..." }.
  * Works for mempool txs too. Returns the raw hex string (with or without the leading
  * "0x") on success, null on any error or timeout. Applies the same AbortController
  * timeout as the sender-nonce lookup so a slow Hiro response cannot stall the consumer.
@@ -125,12 +125,11 @@ async function fetchOnChainRawTx(env: Env, txId: string): Promise<string | null>
   try {
     const base = getHiroBaseUrl(env.STACKS_NETWORK ?? "testnet");
     const headers = getHiroHeaders(env.HIRO_API_KEY);
-    const url = `${base}/extended/v1/tx/${txId}/raw`;
+    const url = `${base}${hiroRawTxPath(txId)}`;
     const response = await fetch(url, { headers, signal: controller.signal });
     if (!response.ok) return null;
-    const json = await response.json() as { raw_tx?: string };
-    const rawTx = json?.raw_tx;
-    if (typeof rawTx !== "string" || rawTx.length === 0) return null;
+    const rawTx = rawTxFromV3(await response.json());
+    if (!rawTx) return null;
     // Hiro returns "0x<hex>" — strip the prefix so verifyPaymentParams gets bare hex
     return rawTx.startsWith("0x") ? rawTx.slice(2) : rawTx;
   } catch {
