@@ -7,7 +7,7 @@ import {
 import { STACKS_MAINNET, STACKS_TESTNET } from "@stacks/network";
 import type { BroadcastOnlyResult, Env, Logger } from "../types";
 import { SettlementService } from "../services/settlement";
-import { getHiroBaseUrl, getHiroHeaders, hiroNoncesPath, stripHexPrefix, v1NoncesFromV3 } from "../utils";
+import { getHiroBaseUrl, getHiroHeaders, hiroNoncesPath, hiroStxBalancePath, stripHexPrefix, v1NoncesFromV3 } from "../utils";
 import { createWorkerLogger } from "../utils/logger";
 
 const HIRO_NONCE_TIMEOUT_MS = 10_000;
@@ -87,6 +87,12 @@ export interface SentStore {
 /** Hiro tx_status for a txid, or null when Hiro has not seen it (or could not be read). */
 export type TxStatusLookup = (txid: string) => Promise<string | null>;
 
+/**
+ * STX (µSTX) a sponsor wallet can still spend on fees: unlocked balance minus what its pending
+ * mempool txs already spend (#492). Null when Hiro could not be read.
+ */
+export type SpendableLookup = (address: string) => Promise<bigint | null>;
+
 /** Key for a client-signed tx: SHA-256 of its hex, so the same bytes map to the same payment. */
 export async function sentKey(txHex: string): Promise<string> {
   const bytes = new TextEncoder().encode(stripHexPrefix(txHex).toLowerCase());
@@ -138,7 +144,8 @@ export class SponsorWallet {
     private readonly budget: BudgetStore,
     private readonly txStatus: TxStatusLookup = async () => null,
     private readonly sent: SentStore = noSentStore(),
-    private readonly sleep: (ms: number) => Promise<void> = (ms) => new Promise((r) => setTimeout(r, ms))
+    private readonly sleep: (ms: number) => Promise<void> = (ms) => new Promise((r) => setTimeout(r, ms)),
+    private readonly spendable: SpendableLookup = async () => null
   ) {}
 
   /**
@@ -190,6 +197,22 @@ export class SponsorWallet {
         details: `Spent ${spent} of ${limit} µSTX today (UTC)`,
         retryable: true,
         responsible: "sponsor",
+      };
+    }
+
+    // The node checks the fee against the confirmed balance only, so a wallet whose pending txs
+    // already spend it passes admission and then never mines (#492). Refuse before signing.
+    // A failed read skips the check; a NotEnoughFunds at broadcast is still classified (#491).
+    const spendable = await this.spendable(address);
+    if (spendable !== null && spendable < BigInt(fee)) {
+      this.logger.error("sponsor_wallet_short", { address, spendable: spendable.toString(), fee });
+      return {
+        ok: false,
+        error: "Sponsor wallet cannot cover the fee",
+        details: `Spendable ${spendable} µSTX after pending txs, fee ${fee} µSTX`,
+        retryable: true,
+        responsible: "sponsor",
+        insufficientFundsPayer: "sponsor",
       };
     }
 
@@ -412,6 +435,27 @@ async function fetchHiroNonces(env: Env, address: string): Promise<HiroNonces> {
 }
 
 /**
+ * Unlocked STX minus pending outbound (Hiro v3 `available` and `mempool.outbound`; `mempool` is
+ * null when nothing is pending). https://docs.hiro.so/en/apis/stacks-blockchain-api/v1-to-v3-migration
+ */
+async function fetchHiroSpendable(env: Env, logger: Logger, address: string): Promise<bigint | null> {
+  try {
+    const res = await fetch(`${getHiroBaseUrl(env.STACKS_NETWORK)}${hiroStxBalancePath(address)}`, {
+      headers: getHiroHeaders(env.HIRO_API_KEY),
+      signal: AbortSignal.timeout(HIRO_NONCE_TIMEOUT_MS),
+    });
+    if (!res.ok) throw new Error(`Hiro balance responded ${res.status}`);
+    const data = (await res.json()) as { available?: unknown; mempool?: { outbound?: unknown } | null };
+    if (typeof data.available !== "string") throw new Error("Hiro balance missing available");
+    const outbound = typeof data.mempool?.outbound === "string" ? BigInt(data.mempool.outbound) : 0n;
+    return BigInt(data.available) - outbound;
+  } catch (e) {
+    logger.warn("sponsor_balance_read_failed", { address, error: e instanceof Error ? e.message : String(e) });
+    return null;
+  }
+}
+
+/**
  * One instance per sponsor wallet (`idFromName("wallet-<index>")`). A Durable Object is
  * single-instance, so the in-memory lock and nonce cache in SponsorWallet hold across all
  * Worker isolates. State is memory-only: after an eviction the next call re-reads Hiro.
@@ -440,7 +484,9 @@ export class SponsorWalletDO {
           await state.storage.put(`sent:${key}`, value);
           if ((await state.storage.getAlarm()) === null) await state.storage.setAlarm(Date.now() + SENT_TTL_MS);
         },
-      }
+      },
+      undefined,
+      (address) => fetchHiroSpendable(env, logger, address)
     );
   }
 

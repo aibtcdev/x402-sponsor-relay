@@ -8,7 +8,7 @@ import {
   principalCV,
   uintCV,
 } from "@stacks/transactions";
-import { SponsorWallet, type BudgetStore, type SentRecord, type SentStore, type TxStatusLookup } from "../durable-objects/sponsor-wallet-do";
+import { SponsorWallet, type BudgetStore, type SentRecord, type SentStore, type SpendableLookup, type TxStatusLookup } from "../durable-objects/sponsor-wallet-do";
 import type { BroadcastOnlyResult, Env, Logger } from "../types";
 
 const logger: Logger = { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} };
@@ -67,9 +67,10 @@ class TestWallet extends SponsorWallet {
   constructor(
     e: WalletArgs[0], l: WalletArgs[1], b: WalletArgs[2], f: WalletArgs[3], bud: WalletArgs[4],
     txStatus: TxStatusLookup = async () => null,
-    sent?: SentStore
+    sent?: SentStore,
+    spendable?: SpendableLookup
   ) {
-    super(e, l, b, f, bud, txStatus, sent, async () => {});
+    super(e, l, b, f, bud, txStatus, sent, async () => {}, spendable);
   }
 }
 
@@ -192,6 +193,34 @@ describe("SponsorWallet", () => {
 
     expect(result).toMatchObject({ ok: false, error: "Daily sponsor budget reached" });
     expect(broadcast).not.toHaveBeenCalled();
+  });
+
+  it("refuses before signing when pending txs leave the sponsor less than the fee (#492)", async () => {
+    const broadcast = vi.fn();
+    const budget = memoryBudget();
+    const spendable = vi.fn(async () => 2999n);
+    const wallet = new TestWallet(env, logger, broadcast, nonces({ possible_next_nonce: 0 }), budget, undefined, undefined, spendable);
+
+    const result = await wallet.sponsorAndBroadcast({ txHex: await sponsoredTxHex(), sponsorKey, fee: "3000", senderAddress });
+
+    expect(spendable).toHaveBeenCalledWith(sponsorAddress);
+    expect(result).toMatchObject({ ok: false, retryable: true, responsible: "sponsor", insufficientFundsPayer: "sponsor" });
+    expect(broadcast).not.toHaveBeenCalled();
+    expect(budget.value).toBeUndefined();
+  });
+
+  it("sponsors when the spendable balance covers the fee exactly, or cannot be read", async () => {
+    for (const value of [3000n, null]) {
+      const broadcast = vi.fn(async (): Promise<BroadcastOnlyResult> => ({ txid: "t" }));
+      const wallet = new TestWallet(
+        env, logger, broadcast, nonces({ possible_next_nonce: 0 }), memoryBudget(), undefined, undefined, async () => value
+      );
+
+      const result = await wallet.sponsorAndBroadcast({ txHex: await sponsoredTxHex(), sponsorKey, fee: "3000", senderAddress });
+
+      expect(result).toMatchObject({ ok: true, txid: "t" });
+      expect(broadcast).toHaveBeenCalledTimes(1);
+    }
   });
 
   it("adds each successful fee to today's spend and resets on a new day", async () => {
