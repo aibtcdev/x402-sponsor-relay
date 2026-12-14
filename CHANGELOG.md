@@ -7,6 +7,13 @@
 * **nonce:** repair stale-low sender frontiers in the alarm cycle with a 5 minute repair age, 10 minute refresh cooldown, and 15 minute hand expiry
 * **docs:** update agent and ops guidance for held sender queues and stale-sender recovery
 
+## [1.35.1](https://github.com/aibtcdev/x402-sponsor-relay/compare/x402-sponsor-relay-v1.35.0...x402-sponsor-relay-v1.35.1) (2026-12-14)
+
+
+### Bug Fixes
+
+* **hiro:** look up a sender's pending tx on the v3 principal mempool route ([#505](https://github.com/aibtcdev/x402-sponsor-relay/issues/505) item 2) ([#511](https://github.com/aibtcdev/x402-sponsor-relay/issues/511)) ([2ec79aa](https://github.com/aibtcdev/x402-sponsor-relay/commit/2ec79aa7976df08ced0d4e2006a2848d57e06603))
+
 ## [1.35.0](https://github.com/aibtcdev/x402-sponsor-relay/compare/x402-sponsor-relay-v1.34.0...x402-sponsor-relay-v1.35.0) (2026-12-14)
 
 
