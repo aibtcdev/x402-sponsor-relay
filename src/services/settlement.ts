@@ -844,14 +844,10 @@ export class SettlementService {
     for (let nodeIndex = 0; nodeIndex < broadcastTargets.length; nodeIndex++) {
       const target = broadcastTargets[nodeIndex];
       const broadcastUrl = `${target.baseUrl}/v2/transactions`;
-      let broadcastHeaders: Record<string, string> = {
+      const broadcastHeaders: Record<string, string> = {
         "Content-Type": "application/octet-stream",
         ...target.headers,
       };
-      // Hiro's gateway answers 401/403 to a bad, expired or revoked x-api-key
-      // before the node sees the tx. That is a key problem, not a tx rejection,
-      // so it must not fail the broadcast: drop the key and retry this node once.
-      let keyDropped = false;
 
       // Each node gets up to BROADCAST_MAX_ATTEMPTS attempts before we move on.
       // This preserves the existing retry-on-transient-failure behaviour per node.
@@ -866,24 +862,6 @@ export class SettlementService {
           });
 
           const responseText = await broadcastResponse.text();
-
-          if (
-            (broadcastResponse.status === 401 || broadcastResponse.status === 403) &&
-            "x-api-key" in broadcastHeaders &&
-            !keyDropped
-          ) {
-            this.logger.error("hiro_api_key_rejected", {
-              status: broadcastResponse.status,
-              nodeUrl: target.baseUrl,
-              body: responseText.slice(0, 200),
-              message: "HIRO_API_KEY was rejected; retrying broadcast without the key. Check the secret.",
-            });
-            const { "x-api-key": _rejectedKey, ...withoutKey } = broadcastHeaders;
-            broadcastHeaders = withoutKey;
-            keyDropped = true;
-            attempt--; // the retry without the key does not use up one of this node's attempts
-            continue;
-          }
 
           if (broadcastResponse.ok) {
             // Success: body is a JSON-quoted txid string, e.g. "\"0x1234...\""
@@ -948,6 +926,29 @@ export class SettlementService {
           // NONCE_CONFLICT_REASONS, so nonce errors get clientRejection set too.
           // We also set nonceConflict for nonce errors so that endpoints with a
           // sponsor nonce pool (e.g. relay-sponsored payments) can trigger resync.
+          // 401/403 to a request that carried x-api-key: Hiro's gateway rejected the
+          // relay's HIRO_API_KEY before the node saw the tx. The tx is not at fault,
+          // so this is a relay-side, retryable failure, not a client rejection.
+          if (
+            (broadcastResponse.status === 401 || broadcastResponse.status === 403) &&
+            "x-api-key" in target.headers
+          ) {
+            this.logger.error("hiro_api_key_rejected", {
+              status: broadcastResponse.status,
+              body: responseText.slice(0, 200),
+              nodeUrl: target.baseUrl,
+              operator_alert: true,
+              message: "Hiro rejected HIRO_API_KEY on broadcast; check the secret",
+            });
+            return {
+              error: "Broadcast failed",
+              details: "The relay's Hiro API key was rejected",
+              retryable: true,
+              nodeUrl: target.baseUrl,
+              httpStatus: broadcastResponse.status,
+            };
+          }
+
           if (broadcastResponse.status >= 400 && broadcastResponse.status < 500) {
             const matchedReason = CLIENT_REJECTION_REASONS.find(
               (reason) => conflictDetails.includes(reason)

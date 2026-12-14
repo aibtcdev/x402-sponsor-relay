@@ -10,7 +10,8 @@ const HIRO_CHECK_TIMEOUT_MS = 10000;
  *
  * Performs a self-check:
  *   1. Sponsor wallet is configured (SPONSOR_MNEMONIC or SPONSOR_PRIVATE_KEY set)
- *   2. Hiro API is reachable (GET /extended returns HTTP 200)
+ *   2. Hiro API is reachable (GET /extended returns HTTP 200), and accepts
+ *      HIRO_API_KEY when one is set: a rejected key fails every broadcast.
  *
  * Health results are stored in KV under the "settlement" key prefix.
  */
@@ -57,8 +58,9 @@ export class SettlementHealthService {
       return false;
     }
 
-    // Check 2: Hiro API reachable
-    const hiroUrl = `${getHiroBaseUrl(this.env.STACKS_NETWORK)}/extended`;
+    // Check 2: Hiro API reachable and accepting our key. The query string keeps
+    // the request off Cloudflare's cache, which answers 200 whatever the key.
+    const hiroUrl = `${getHiroBaseUrl(this.env.STACKS_NETWORK)}/extended?nocache=${crypto.randomUUID()}`;
 
     try {
       const response = await fetch(hiroUrl, {
@@ -68,6 +70,17 @@ export class SettlementHealthService {
       });
 
       const latencyMs = Math.round(performance.now() - startTime);
+
+      if ((response.status === 401 || response.status === 403) && this.env.HIRO_API_KEY) {
+        this.logger.error("hiro_api_key_rejected", { status: response.status, operator_alert: true });
+        await this.healthMonitor.recordCheck({
+          status: "down",
+          latencyMs,
+          httpStatus: response.status,
+          error: `Hiro rejected HIRO_API_KEY (HTTP ${response.status}); broadcasts fail until the secret is fixed`,
+        });
+        return false;
+      }
 
       if (!response.ok) {
         this.logger.warn("Settlement health check: Hiro API returned non-2xx", {
