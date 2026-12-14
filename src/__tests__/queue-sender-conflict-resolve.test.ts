@@ -820,7 +820,14 @@ describe("queue consumer: sender-nonce lookup filters by sender and checks the m
   /** Route Hiro by URL: mined list, mempool list, raw tx. */
   function hiro(routes: { mined?: Row[]; mempool?: Row[]; raw?: string }) {
     mocks.fetch.mockImplementation(async (url: string) => {
-      if (url.includes("/extended/v1/tx/mempool?")) return { ok: true, json: async () => ({ results: routes.mempool ?? [] }) };
+      // v3 principal mempool list, served in the v3 shape (status, sender.address, sender.nonce).
+      if (url.includes("/extended/v3/principals/") && url.includes("/mempool/transactions?")) {
+        const results = (routes.mempool ?? []).map((tx) => ({
+          tx_id: tx.tx_id, status: tx.tx_status, sender: { address: tx.sender_address, nonce: tx.nonce },
+        }));
+        return { ok: true, json: async () => ({ total: results.length, limit: 50, cursor: { next: null }, results }) };
+      }
+      if (url.includes("/extended/v1/tx/mempool")) throw new Error(`deprecated v1 mempool route called: ${url}`);
       if (url.includes("/extended/v1/tx?")) return { ok: true, json: async () => ({ results: routes.mined ?? [] }) };
       // The old address/transactions list: every tx involving the address, incoming ones too.
       if (url.includes("/address/")) return { ok: true, json: async () => ({ results: routes.mined ?? [] }) };
@@ -888,6 +895,27 @@ describe("queue consumer: sender-nonce lookup filters by sender and checks the m
     expect(record).toMatchObject({ status: "mempool", txid: "0xpending" });
     expect(await kv.get("txid_map:0xpending")).toBe("pay_410_mempool_match");
     expect(message.ack).toHaveBeenCalledTimes(1);
+  });
+
+  it("reads the sender's pending txs from the v3 principal mempool route", async () => {
+    hiro({ mempool: [{ tx_id: "0xpending", tx_status: "pending", nonce: 7, sender_address: SENDER }], raw: "pendinghex" });
+    mocks.verifyPaymentParams.mockReturnValue({ valid: true, data: {} });
+
+    await run("pay_410_v3_route");
+
+    const urls = mocks.fetch.mock.calls.map(([u]) => String(u));
+    expect(urls.some((u) => u.includes(`/extended/v3/principals/${SENDER}/mempool/transactions?limit=50`))).toBe(true);
+    expect(urls.some((u) => u.includes("/extended/v1/tx/mempool"))).toBe(false);
+  });
+
+  it("ignores a pending tx at the same nonce from another sender", async () => {
+    hiro({ mempool: [{ tx_id: "0xincomingpending", tx_status: "pending", nonce: 7, sender_address: "SP3SOMEONEELSE0000000000000000000000000" }] });
+
+    const { record } = await run("pay_410_mempool_incoming");
+
+    expect(record?.status).toBe("failed");
+    expect(record?.terminalReason).toBe("sender_nonce_duplicate");
+    expect(mocks.verifyPaymentParams).not.toHaveBeenCalled();
   });
 
   it("marks superseded when the pending tx does not satisfy settle requirements", async () => {
