@@ -844,10 +844,14 @@ export class SettlementService {
     for (let nodeIndex = 0; nodeIndex < broadcastTargets.length; nodeIndex++) {
       const target = broadcastTargets[nodeIndex];
       const broadcastUrl = `${target.baseUrl}/v2/transactions`;
-      const broadcastHeaders: Record<string, string> = {
+      let broadcastHeaders: Record<string, string> = {
         "Content-Type": "application/octet-stream",
         ...target.headers,
       };
+      // Hiro's gateway answers 401/403 to a bad, expired or revoked x-api-key
+      // before the node sees the tx. That is a key problem, not a tx rejection,
+      // so it must not fail the broadcast: drop the key and retry this node once.
+      let keyDropped = false;
 
       // Each node gets up to BROADCAST_MAX_ATTEMPTS attempts before we move on.
       // This preserves the existing retry-on-transient-failure behaviour per node.
@@ -862,6 +866,24 @@ export class SettlementService {
           });
 
           const responseText = await broadcastResponse.text();
+
+          if (
+            (broadcastResponse.status === 401 || broadcastResponse.status === 403) &&
+            "x-api-key" in broadcastHeaders &&
+            !keyDropped
+          ) {
+            this.logger.error("hiro_api_key_rejected", {
+              status: broadcastResponse.status,
+              nodeUrl: target.baseUrl,
+              body: responseText.slice(0, 200),
+              message: "HIRO_API_KEY was rejected; retrying broadcast without the key. Check the secret.",
+            });
+            const { "x-api-key": _rejectedKey, ...withoutKey } = broadcastHeaders;
+            broadcastHeaders = withoutKey;
+            keyDropped = true;
+            attempt--; // the retry without the key does not use up one of this node's attempts
+            continue;
+          }
 
           if (broadcastResponse.ok) {
             // Success: body is a JSON-quoted txid string, e.g. "\"0x1234...\""
