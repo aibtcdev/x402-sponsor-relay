@@ -73,3 +73,103 @@ export function rawTxFromV3(body: unknown): string | null {
   const raw = (body as { raw?: unknown } | null)?.raw;
   return typeof raw === "string" && raw.length > 0 ? raw : null;
 }
+
+/** Path of the v3 mempool list (replaces `/extended/v1/address/{sponsor}/mempool` for sponsor reads). */
+export const HIRO_V3_MEMPOOL_TXS_PATH = "/extended/v3/mempool/transactions";
+
+/** Default page cap for a sponsor mempool scan: 10 pages of 50 = 500 mempool txs. */
+export const MEMPOOL_SCAN_MAX_PAGES = 10;
+/** Default timeout for one mempool page (ms). */
+export const MEMPOOL_SCAN_PAGE_TIMEOUT_MS = 10_000;
+/** Default wall-clock budget for a whole scan (ms): past it the scan stops and returns what it read. */
+export const MEMPOOL_SCAN_BUDGET_MS = 20_000;
+
+export interface SponsorMempoolScanOptions {
+  maxPages?: number;
+  pageTimeoutMs?: number;
+  budgetMs?: number;
+}
+
+export interface SponsorMempoolScan {
+  /** Per sponsor address: its sponsored mempool txs in v1 field names, keyed by sponsor nonce. */
+  bySponsor: Map<string, Record<number, V1TxView>>;
+  /** Mempool txs read. */
+  scanned: number;
+  /** Pages read. */
+  pages: number;
+  /** Mempool size Hiro reported on the last page read, if any. */
+  total?: number;
+  /** True when the page cap or the time budget stopped the scan with pages left (the snapshot is partial). */
+  truncated: boolean;
+}
+
+/**
+ * Read the sponsored mempool txs of `sponsorAddresses` from `GET /extended/v3/mempool/transactions`.
+ *
+ * v3 has no route that filters the mempool by sponsor: `/v3/principals/{p}/mempool/transactions`
+ * matches sender, token-transfer recipient and contract ids, never the sponsor. So this walks the
+ * mempool list (cursor-paginated, 50 per page) once and keeps the txs whose `sponsor.address` is
+ * one of ours. One scan serves every wallet.
+ *
+ * The list is read oldest first (`order=asc`), so when the page cap or the time budget stops the
+ * scan early, what is left unread is the newest txs. Stuck txs, ghosts and old orphans, which are
+ * what reconcile looks for, are read first. A partial scan is not wrong: callers act only on the
+ * nonces it found. Each page has its own timeout, clipped to the time left in the budget. A page
+ * after the first that fails for any reason (timeout, non-2xx, malformed answer) ends the scan as
+ * truncated with what was read. Throws only when the first page fails.
+ */
+export async function fetchSponsorMempoolSnapshots(
+  baseUrl: string,
+  sponsorAddresses: string[],
+  headers: Record<string, string>,
+  options: SponsorMempoolScanOptions = {}
+): Promise<SponsorMempoolScan> {
+  const maxPages = options.maxPages ?? MEMPOOL_SCAN_MAX_PAGES;
+  const pageTimeoutMs = options.pageTimeoutMs ?? MEMPOOL_SCAN_PAGE_TIMEOUT_MS;
+  const deadline = Date.now() + (options.budgetMs ?? MEMPOOL_SCAN_BUDGET_MS);
+  const bySponsor = new Map<string, Record<number, V1TxView>>();
+  for (const address of sponsorAddresses) bySponsor.set(address, {});
+  let cursor: string | null = null;
+  let scanned = 0;
+  let pages = 0;
+  let total: number | undefined;
+  while (pages < maxPages) {
+    const remaining = deadline - Date.now();
+    if (pages > 0 && remaining <= 0) break;
+    const qs = new URLSearchParams({ limit: "50", order: "asc" });
+    if (cursor) qs.set("cursor", cursor);
+    const url = `${baseUrl}${HIRO_V3_MEMPOOL_TXS_PATH}?${qs.toString()}`;
+    let response: Response;
+    let data: { results?: unknown; total?: unknown; cursor?: { next?: unknown } | null };
+    try {
+      response = await fetch(url, {
+        headers,
+        signal: AbortSignal.timeout(pages === 0 ? pageTimeoutMs : Math.min(pageTimeoutMs, remaining)),
+      });
+      if (!response.ok) {
+        const body = await response.text().catch(() => "");
+        throw new Error(`Hiro mempool fetch failed: ${response.status} ${response.statusText} url=${url} body=${body}`);
+      }
+      data = (await response.json()) as typeof data;
+      if (!Array.isArray(data?.results)) throw new Error(`Hiro mempool answer has no results array (${url})`);
+    } catch (e) {
+      // Any failure on a later page (timeout, 429/5xx, bad body) ends the scan with what was read,
+      // so one bad page does not blind every wallet. Only a first-page failure fails the snapshot.
+      if (pages > 0) break;
+      throw e;
+    }
+    pages++;
+    if (typeof data.total === "number") total = data.total;
+    for (const item of data.results) {
+      scanned++;
+      const tx = v1TxFromV3(item);
+      if (!tx.sponsored || tx.sponsor_address === undefined || tx.sponsor_nonce === undefined) continue;
+      const mine = bySponsor.get(tx.sponsor_address);
+      if (mine) mine[tx.sponsor_nonce] = tx;
+    }
+    const next = data.cursor?.next;
+    if (typeof next !== "string" || next.length === 0) return { bySponsor, scanned, pages, total, truncated: false };
+    cursor = next;
+  }
+  return { bySponsor, scanned, pages, total, truncated: true };
+}

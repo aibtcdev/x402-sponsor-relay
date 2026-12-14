@@ -31,6 +31,7 @@ import {
   v1NoncesFromV3,
   v1TransactionsFromV3,
   v1TxFromV3,
+  fetchSponsorMempoolSnapshots,
 } from "../utils";
 import {
   getPaymentRecord,
@@ -695,6 +696,8 @@ function extractOriginSignature(tx: StacksTransactionWire): string | null {
 const HIRO_NONCE_CACHE_TTL_MS = 30 * 1000;
 /** Timeout for Hiro nonce info fetch requests (ms) */
 const HIRO_NONCE_FETCH_TIMEOUT_MS = 10000;
+/** Minimum interval between mempool_snapshot_truncated warnings from one NonceDO instance. */
+const MEMPOOL_TRUNCATED_LOG_INTERVAL_MS = 10 * 60 * 1000;
 
 export class NonceDO {
   private readonly sql: DurableObjectStorage["sql"];
@@ -702,6 +705,8 @@ export class NonceDO {
   private readonly env: Env;
   /** Per-wallet cache of Hiro possible_next_nonce to avoid redundant API calls */
   private readonly hiroNonceCache = new Map<number, { value: number; expiresAt: number }>();
+  /** When mempool_snapshot_truncated was last logged (rate limit; 0 = never). */
+  private lastMempoolTruncatedLogAt = 0;
 
   /**
    * Monotonic chain frontier per wallet — the highest `possible_next_nonce` ever
@@ -2708,56 +2713,48 @@ export class NonceDO {
   }
 
   /**
-   * Fetch all mempool transactions sponsored by the given address in a single Hiro call.
-   * Returns a nonce-indexed map suitable for passing to tx-schemas reconcile().
+   * Fetch the mempool transactions sponsored by each of the given addresses.
+   * Returns, per address, a nonce-indexed map suitable for passing to tx-schemas reconcile().
    *
-   * Phase 4: used by runSchemaReconcileForWallet() to build the mempoolReadByNonce input.
-   * One call per sponsor address per alarm cycle (not per-txid).
+   * Used by the alarm to build runSchemaReconcileForWallet()'s mempoolReadByNonce input.
+   * One scan of GET /extended/v3/mempool/transactions per alarm cycle serves every wallet:
+   * v3 has no route that filters the mempool by sponsor (the v1 address/mempool route did),
+   * so the scan keeps the txs whose sponsor is one of ours (fetchSponsorMempoolSnapshots).
+   * The scan reads oldest first, so a scan cut short by the page cap or time budget leaves out
+   * only the newest txs. It is logged (rate-limited) and still used: reconcile() acts only on
+   * nonces present in the map, so a missing nonce is never classified as dropped.
    *
    * Throws on HTTP/network error — callers must wrap in try/catch and fail-open.
    */
-  private async fetchMempoolForSponsor(
-    sponsorAddress: string
-  ): Promise<Record<number, HiroSponsorTxView>> {
+  private async fetchMempoolForSponsors(
+    sponsorAddresses: string[]
+  ): Promise<Map<string, Record<number, HiroSponsorTxView>>> {
     const base = getHiroBaseUrl(this.env.STACKS_NETWORK ?? "testnet");
     const headers = getHiroHeaders(this.env.HIRO_API_KEY);
-    // Use /extended/v1/address/{principal}/mempool — returns mempool txs where the
-    // principal appears as sender OR sponsor. Required because sponsored txs have
-    // the user (not the relay) as origin sender, so ?sender_address=<sponsor> on
-    // /extended/v1/tx/mempool would miss them entirely.
-    // Still v1: its v3 replacement, /extended/v3/principals/{p}/mempool/transactions, matches
-    // only sender, token-transfer recipient and contract ids, never the sponsor, so it would
-    // return none of these txs. When Hiro answers this route with an error (429 "Please update
-    // to new endpoint"), the throw below makes callers skip the snapshot (fail-open).
-    const url = `${base}/extended/v1/address/${encodeURIComponent(sponsorAddress)}/mempool?limit=50&offset=0`;
-    const response = await fetch(url, {
-      headers,
-      signal: AbortSignal.timeout(HIRO_NONCE_FETCH_TIMEOUT_MS),
+    const scan = await fetchSponsorMempoolSnapshots(base, sponsorAddresses, headers, {
+      pageTimeoutMs: HIRO_NONCE_FETCH_TIMEOUT_MS,
     });
-    if (!response.ok) {
-      const body = await response.text().catch(() => "");
-      throw new Error(`Hiro mempool fetch failed: ${response.status} ${response.statusText} url=${url} body=${body}`);
-    }
-    const data = (await response.json()) as { results?: unknown[]; total?: number };
-    const results = Array.isArray(data?.results) ? data.results : [];
-    if (typeof data?.total === "number" && data.total > results.length) {
+    // A truncated scan is still usable (oldest txs first); warn at most once per interval so a
+    // persistently large mempool does not log on every alarm.
+    if (scan.truncated && Date.now() - this.lastMempoolTruncatedLogAt >= MEMPOOL_TRUNCATED_LOG_INTERVAL_MS) {
+      this.lastMempoolTruncatedLogAt = Date.now();
       this.log("warn", "mempool_snapshot_truncated", {
-        sponsorAddress,
-        total: data.total,
-        fetched: results.length,
+        wallets: sponsorAddresses.length,
+        pages: scan.pages,
+        scanned: scan.scanned,
+        mempoolTotal: scan.total,
       });
     }
-    const byNonce: Record<number, HiroSponsorTxView> = {};
-    for (const item of results) {
-      const parsed = HiroSponsorTxViewSchema.safeParse(item);
-      if (!parsed.success) continue;
-      const tx = parsed.data;
-      // Only include txs where this address is the sponsor (not gap-fills where it's also origin)
-      if (tx.sponsor_address !== sponsorAddress) continue;
-      if (tx.sponsor_nonce === undefined) continue;
-      byNonce[tx.sponsor_nonce] = tx;
+    const out = new Map<string, Record<number, HiroSponsorTxView>>();
+    for (const [address, txs] of scan.bySponsor) {
+      const byNonce: Record<number, HiroSponsorTxView> = {};
+      for (const [nonce, tx] of Object.entries(txs)) {
+        const parsed = HiroSponsorTxViewSchema.safeParse(tx);
+        if (parsed.success) byNonce[Number(nonce)] = parsed.data;
+      }
+      out.set(address, byNonce);
     }
-    return byNonce;
+    return out;
   }
 
   /**
@@ -2852,6 +2849,10 @@ export class NonceDO {
    *
    * Only includes rows with a txid and status set (broadcast lifecycle rows).
    * Rows missing status default to 'broadcast_sent' for legacy compatibility.
+   * Holds the wallet's 200 highest nonces: nonce_intents is never pruned, so
+   * the lowest 200 would be long-mined and every live mempool tx would look
+   * like an orphan. State can't filter instead: 'confirmed' only means the
+   * broadcast was accepted, so those rows can still be pending.
    * Fail-open: returns empty ledger on error.
    */
   private buildSponsorLedger(walletIndex: number, sponsorAddress: string): SponsorLedger {
@@ -2878,7 +2879,7 @@ export class NonceDO {
            LEFT JOIN dispatch_queue dq
              ON dq.wallet_index = ni.wallet_index AND dq.sponsor_nonce = ni.nonce
            WHERE ni.wallet_index = ? AND ni.txid IS NOT NULL
-           ORDER BY ni.nonce ASC
+           ORDER BY ni.nonce DESC
            LIMIT 200`,
           walletIndex
         )
@@ -7466,7 +7467,7 @@ export class NonceDO {
    * Inputs:
    * - ledger: built from nonce_intents via buildSponsorLedger()
    * - wallet: WalletCapacity from buildWalletCapacity()
-   * - mempoolSnapshot: nonce-indexed mempool read from fetchMempoolForSponsor()
+   * - mempoolSnapshot: nonce-indexed mempool read from fetchMempoolForSponsors()
    *
    * Handles reconcile result:
    * - inFlightPendingIndex: grace-window entries — leave completely alone (no adopt/quarantine/re-broadcast)
@@ -8778,17 +8779,16 @@ export class NonceDO {
     // Pre-fetch mempool snapshots in parallel — null means Hiro was unreachable for that wallet.
     // Must stay outside blockConcurrencyWhile; sequential I/O inside the lock risks the 30 s budget.
     const prefetchedMempoolSnapshots = new Map<number, Record<number, HiroSponsorTxView> | null>();
-    if (this.isWalletCapacityEnabled()) {
-      await Promise.all(
-        reconcileWalletsPre.map(async ({ walletIndex, address }) => {
-          try {
-            const snapshot = await this.fetchMempoolForSponsor(address);
-            prefetchedMempoolSnapshots.set(walletIndex, snapshot);
-          } catch (_e) {
-            prefetchedMempoolSnapshots.set(walletIndex, null);
-          }
-        })
-      );
+    if (this.isWalletCapacityEnabled() && reconcileWalletsPre.length > 0) {
+      // One mempool scan serves every wallet in this slice.
+      try {
+        const snapshots = await this.fetchMempoolForSponsors(reconcileWalletsPre.map((w) => w.address));
+        for (const { walletIndex, address } of reconcileWalletsPre) {
+          prefetchedMempoolSnapshots.set(walletIndex, snapshots.get(address) ?? {});
+        }
+      } catch (_e) {
+        for (const { walletIndex } of reconcileWalletsPre) prefetchedMempoolSnapshots.set(walletIndex, null);
+      }
     }
 
     // ---------------------------------------------------------------------------
