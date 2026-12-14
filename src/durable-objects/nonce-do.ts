@@ -2849,6 +2849,10 @@ export class NonceDO {
    *
    * Only includes rows with a txid and status set (broadcast lifecycle rows).
    * Rows missing status default to 'broadcast_sent' for legacy compatibility.
+   * Holds the wallet's 200 highest nonces: nonce_intents is never pruned, so
+   * the lowest 200 would be long-mined and every live mempool tx would look
+   * like an orphan. State can't filter instead: 'confirmed' only means the
+   * broadcast was accepted, so those rows can still be pending.
    * Fail-open: returns empty ledger on error.
    */
   private buildSponsorLedger(walletIndex: number, sponsorAddress: string): SponsorLedger {
@@ -2875,7 +2879,7 @@ export class NonceDO {
            LEFT JOIN dispatch_queue dq
              ON dq.wallet_index = ni.wallet_index AND dq.sponsor_nonce = ni.nonce
            WHERE ni.wallet_index = ? AND ni.txid IS NOT NULL
-           ORDER BY ni.nonce ASC
+           ORDER BY ni.nonce DESC
            LIMIT 200`,
           walletIndex
         )
