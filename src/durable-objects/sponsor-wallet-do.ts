@@ -56,6 +56,11 @@ interface HiroNonces {
 const SENDER_IN_FLIGHT_MS = 10 * 60_000;
 /** How old the locally counted sponsor nonce may get before it is checked against Hiro again. */
 export const NONCE_REVALIDATE_MS = 60_000;
+/**
+ * How old the locally counted spendable balance may get before it is read from Hiro again (#492).
+ * Between reads each sponsored fee is subtracted locally, so payments do not wait on Hiro.
+ */
+export const SPENDABLE_REVALIDATE_MS = 60_000;
 /** A missing nonce we broadcast this recently may just be one Hiro has not indexed yet. */
 export const HIRO_INDEX_GRACE_MS = 30_000;
 /**
@@ -128,6 +133,12 @@ export class SponsorWallet {
   private nextNonce: bigint | null = null;
   /** When the cached nonce was last checked against Hiro. */
   private nonceCheckedAt = 0;
+  /** Spendable µSTX as last read from Hiro, minus the fees sponsored here since (#492). */
+  private spendableLeft: bigint | null = null;
+  /** When spendableLeft was last read from Hiro. */
+  private spendableReadAt = 0;
+  /** True while the wallet is refusing for a short balance, so the warning is logged once per stretch. */
+  private short = false;
   /** Sponsor nonce → when we broadcast it, for HIRO_INDEX_GRACE_MS. */
   private readonly recentSends = new Map<bigint, number>();
   /** Sponsor nonce → when the node rejected it as taken, for OCCUPIED_NONCE_TTL_MS. */
@@ -203,9 +214,11 @@ export class SponsorWallet {
     // The node checks the fee against the confirmed balance only, so a wallet whose pending txs
     // already spend it passes admission and then never mines (#492). Refuse before signing.
     // A failed read skips the check; a NotEnoughFunds at broadcast is still classified (#491).
-    const spendable = await this.spendable(address);
+    const spendable = await this.resolveSpendable(address);
     if (spendable !== null && spendable < BigInt(fee)) {
-      this.logger.error("sponsor_wallet_short", { address, spendable: spendable.toString(), fee });
+      // The queue re-queues refused payments, so log the stretch once; the low-balance alert covers the operator.
+      if (!this.short) this.logger.warn("sponsor_wallet_short", { address, spendable: spendable.toString(), fee });
+      this.short = true;
       return {
         ok: false,
         error: "Sponsor wallet cannot cover the fee",
@@ -215,6 +228,8 @@ export class SponsorWallet {
         insufficientFundsPayer: "sponsor",
       };
     }
+
+    this.short = false;
 
     for (let attempt = 1; ; attempt++) {
       let nonce: bigint;
@@ -246,6 +261,7 @@ export class SponsorWallet {
         // Above a filled hole our own pending txs already hold the next nonces: re-read the chain.
         this.nextNonce = filledHole ? null : nonce + 1n;
         this.recentSends.set(nonce, Date.now());
+        if (this.spendableLeft !== null) this.spendableLeft -= BigInt(fee);
         this.inFlight.set(senderAddress, { nonce: senderNonce, at: Date.now() });
         await this.budget.put(budgetName, { day, spent: (spent + BigInt(fee)).toString() });
         return { ok: true, txid: landedTxid, sponsorNonce: Number(nonce), fee };
@@ -386,6 +402,21 @@ export class SponsorWallet {
       return { nonce: chain, filledHole: false };
     }
     return { nonce: cached, filledHole: false };
+  }
+
+  /**
+   * Spendable µSTX: the local count while it is fresh, else a Hiro read. The local count also
+   * covers our own broadcasts that Hiro has not indexed yet. A failed read returns null (the
+   * payment goes ahead) and is tried again on the next payment.
+   */
+  private async resolveSpendable(address: string): Promise<bigint | null> {
+    const now = Date.now();
+    if (this.spendableLeft !== null && now - this.spendableReadAt < SPENDABLE_REVALIDATE_MS) return this.spendableLeft;
+    const read = await this.spendable(address);
+    if (read === null) return null;
+    this.spendableLeft = read;
+    this.spendableReadAt = now;
+    return read;
   }
 
   private async chainNextNonce(address: string): Promise<bigint> {
