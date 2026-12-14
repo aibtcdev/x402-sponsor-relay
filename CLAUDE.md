@@ -482,7 +482,11 @@ If verification fails, the request is rejected with HTTP 401. If the auth field 
   - `SPONSOR_MNEMONIC` - 24-word mnemonic phrase for sponsor wallet (preferred)
   - `SPONSOR_ACCOUNT_INDEX` - Account index to derive (default: 0, optional)
   - `SPONSOR_PRIVATE_KEY` - Hex private key (fallback, not recommended)
-  - `HIRO_API_KEY` - Optional API key for Hiro fee estimation endpoint (higher rate limits)
+  - `HIRO_API_KEY` - Optional Hiro API key, sent as `x-api-key` on every Hiro call (higher rate limits).
+    Mainnet rejects a bad or expired key with 403: broadcasts then fail as a relay-side, retryable error
+    (`hiro_api_key_rejected`) and the settlement health check reports `down`. Testnet accepts any key, so
+    staging cannot catch a bad one. Check a key with a cache-busting request (a cached `/v2/info` answers 200
+    to any key): `curl -s -o /dev/null -w '%{http_code}\n' -H "x-api-key: $KEY" "https://api.hiro.so/v2/info?nocache=$RANDOM"`
   - `PAYMENT_SPONSOR_PRIVATE_KEY` - **Required** hex private key of the single payment-sponsor wallet
     (`SponsorWalletDO`). It sponsors `POST /sponsor`, `RelayRPC.sponsorPayment` and `RelayRPC.submitPayment`.
     It is a separate wallet from the `SPONSOR_MNEMONIC` pool. Without it, all three return
