@@ -48,7 +48,7 @@ const TRANSIENT_ERROR_FIELDS: Partial<PaymentRecord> = {
   retryable: undefined,
 };
 
-/** Hiro tx fields the sender-nonce lookup reads (mined list and mempool list share them). */
+/** Hiro v1 tx fields the mined sender-nonce lookup reads. */
 interface HiroTxSummary {
   tx_id: string;
   tx_status: string;
@@ -56,24 +56,24 @@ interface HiroTxSummary {
   sender_address: string;
 }
 
-/** GET a Hiro tx list and return the entry sent by `senderAddress` at `senderNonce`, or null. */
-async function findSenderTx(
-  env: Env,
-  path: string,
-  senderAddress: string,
-  senderNonce: number
-): Promise<HiroTxSummary | null> {
+/** Hiro v3 mempool tx fields the pending sender-nonce lookup reads (v1 `tx_status`,
+ *  `sender_address`, `nonce` are `status`, `sender.address`, `sender.nonce` in v3). */
+interface HiroV3MempoolTx {
+  tx_id: string;
+  status: string;
+  sender?: { address?: string; nonce?: number };
+}
+
+/** GET a Hiro list route and return its `results`, or null on any error or bad shape. */
+async function fetchHiroResults<T>(env: Env, path: string): Promise<T[] | null> {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), HIRO_LOOKUP_TIMEOUT_MS);
   try {
     const base = getHiroBaseUrl(env.STACKS_NETWORK ?? "testnet");
     const response = await fetch(`${base}${path}`, { headers: getHiroHeaders(env.HIRO_API_KEY), signal: controller.signal });
     if (!response.ok) return null;
-    const json = await response.json() as { results?: HiroTxSummary[] };
-    if (!Array.isArray(json?.results)) return null;
-    // Check the sender as well as the nonce: an incoming tx from another account can carry
-    // the same nonce, and matching it would wrongly terminalize this payment.
-    return json.results.find((tx) => tx.sender_address === senderAddress && tx.nonce === senderNonce) ?? null;
+    const json = await response.json() as { results?: T[] };
+    return Array.isArray(json?.results) ? json.results : null;
   } catch {
     return null;
   } finally {
@@ -88,7 +88,8 @@ async function findSenderTx(
  *
  * 1. Mined: GET /extended/v1/tx?from_address={sender}&nonce={nonce}. Hiro filters by sender
  *    and nonce, so the sender's tx is found however many txs it has sent or received since.
- * 2. Mempool (#410): GET /extended/v1/tx/mempool?sender_address={sender}. A tx that is still
+ * 2. Mempool (#410): GET /extended/v3/principals/{sender}/mempool/transactions (Hiro's v3
+ *    replacement for the deprecated v1 sender_address mempool filter). A tx that is still
  *    pending is returned with txStatus "pending" so the caller can verify it and park the
  *    payment in "mempool" for the healers, instead of failing a payment that may yet settle.
  *
@@ -100,12 +101,19 @@ async function lookupTxByAddressNonce(
   senderNonce: number
 ): Promise<{ txId: string; txStatus: string } | null> {
   const sender = encodeURIComponent(senderAddress);
-  const mined = await findSenderTx(env, `/extended/v1/tx?from_address=${sender}&nonce=${senderNonce}&limit=1`, senderAddress, senderNonce);
+  // Check the sender as well as the nonce in both lists: an incoming tx from another account
+  // can carry the same nonce, and matching it would wrongly terminalize this payment.
+  const minedList = await fetchHiroResults<HiroTxSummary>(env, `/extended/v1/tx?from_address=${sender}&nonce=${senderNonce}&limit=1`);
+  const mined = minedList?.find((tx) => tx.sender_address === senderAddress && tx.nonce === senderNonce);
   if (mined) return { txId: mined.tx_id, txStatus: mined.tx_status };
 
   // A sender has at most a few dozen txs pending (the chaining limit), so one page covers it.
-  const pending = await findSenderTx(env, `/extended/v1/tx/mempool?sender_address=${sender}&limit=50`, senderAddress, senderNonce);
-  if (pending && pending.tx_status === "pending") return { txId: pending.tx_id, txStatus: "pending" };
+  // 50 is also this route's maximum page size (limit=51 answers 400).
+  const pendingList = await fetchHiroResults<HiroV3MempoolTx>(env, `/extended/v3/principals/${sender}/mempool/transactions?limit=50`);
+  const pending = pendingList?.find(
+    (tx) => tx.sender?.address === senderAddress && tx.sender?.nonce === senderNonce && tx.status === "pending"
+  );
+  if (pending) return { txId: pending.tx_id, txStatus: "pending" };
   return null;
 }
 
