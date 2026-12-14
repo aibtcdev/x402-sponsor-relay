@@ -920,6 +920,29 @@ export class SettlementService {
           // NONCE_CONFLICT_REASONS, so nonce errors get clientRejection set too.
           // We also set nonceConflict for nonce errors so that endpoints with a
           // sponsor nonce pool (e.g. relay-sponsored payments) can trigger resync.
+          // 401/403 to a request that carried x-api-key: Hiro's gateway rejected the
+          // relay's HIRO_API_KEY before the node saw the tx. The tx is not at fault,
+          // so this is a relay-side, retryable failure, not a client rejection.
+          if (
+            (broadcastResponse.status === 401 || broadcastResponse.status === 403) &&
+            "x-api-key" in target.headers
+          ) {
+            this.logger.error("hiro_api_key_rejected", {
+              status: broadcastResponse.status,
+              body: responseText.slice(0, 200),
+              nodeUrl: target.baseUrl,
+              operator_alert: true,
+              message: "Hiro rejected HIRO_API_KEY on broadcast; check the secret",
+            });
+            return {
+              error: "Broadcast failed",
+              details: "The relay's Hiro API key was rejected",
+              retryable: true,
+              nodeUrl: target.baseUrl,
+              httpStatus: broadcastResponse.status,
+            };
+          }
+
           if (broadcastResponse.status >= 400 && broadcastResponse.status < 500) {
             const matchedReason = CLIENT_REJECTION_REASONS.find(
               (reason) => conflictDetails.includes(reason)
