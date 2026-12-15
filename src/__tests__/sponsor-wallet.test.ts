@@ -8,7 +8,7 @@ import {
   principalCV,
   uintCV,
 } from "@stacks/transactions";
-import { SponsorWallet, type BudgetStore, type SentRecord, type SentStore, type TxStatusLookup } from "../durable-objects/sponsor-wallet-do";
+import { SPENDABLE_REVALIDATE_MS, SponsorWallet, type BudgetStore, type SentRecord, type SentStore, type SpendableLookup, type TxStatusLookup } from "../durable-objects/sponsor-wallet-do";
 import type { BroadcastOnlyResult, Env, Logger } from "../types";
 
 const logger: Logger = { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} };
@@ -67,9 +67,10 @@ class TestWallet extends SponsorWallet {
   constructor(
     e: WalletArgs[0], l: WalletArgs[1], b: WalletArgs[2], f: WalletArgs[3], bud: WalletArgs[4],
     txStatus: TxStatusLookup = async () => null,
-    sent?: SentStore
+    sent?: SentStore,
+    spendable?: SpendableLookup
   ) {
-    super(e, l, b, f, bud, txStatus, sent, async () => {});
+    super(e, l, b, f, bud, txStatus, sent, async () => {}, spendable);
   }
 }
 
@@ -192,6 +193,85 @@ describe("SponsorWallet", () => {
 
     expect(result).toMatchObject({ ok: false, error: "Daily sponsor budget reached" });
     expect(broadcast).not.toHaveBeenCalled();
+  });
+
+  it("refuses before signing when pending txs leave the sponsor less than the fee (#492)", async () => {
+    const broadcast = vi.fn();
+    const budget = memoryBudget();
+    const spendable = vi.fn(async () => 2999n);
+    const wallet = new TestWallet(env, logger, broadcast, nonces({ possible_next_nonce: 0 }), budget, undefined, undefined, spendable);
+
+    const result = await wallet.sponsorAndBroadcast({ txHex: await sponsoredTxHex(), sponsorKey, fee: "3000", senderAddress });
+
+    expect(spendable).toHaveBeenCalledWith(sponsorAddress);
+    expect(result).toMatchObject({ ok: false, retryable: true, responsible: "sponsor", insufficientFundsPayer: "sponsor" });
+    expect(broadcast).not.toHaveBeenCalled();
+    expect(budget.value).toBeUndefined();
+  });
+
+  it("sponsors when the spendable balance covers the fee exactly, or cannot be read", async () => {
+    for (const value of [3000n, null]) {
+      const broadcast = vi.fn(async (): Promise<BroadcastOnlyResult> => ({ txid: "t" }));
+      const wallet = new TestWallet(
+        env, logger, broadcast, nonces({ possible_next_nonce: 0 }), memoryBudget(), undefined, undefined, async () => value
+      );
+
+      const result = await wallet.sponsorAndBroadcast({ txHex: await sponsoredTxHex(), sponsorKey, fee: "3000", senderAddress });
+
+      expect(result).toMatchObject({ ok: true, txid: "t" });
+      expect(broadcast).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it("reads the spendable balance once, then counts each sponsored fee locally until it is stale (#492)", async () => {
+    vi.useFakeTimers({ now: new Date("2026-12-14T00:00:00Z"), toFake: ["Date"] });
+    try {
+      const broadcast = vi.fn(async (): Promise<BroadcastOnlyResult> => ({ txid: `t${broadcast.mock.calls.length}` }));
+      const spendable = vi.fn(async () => 7000n);
+      const wallet = new TestWallet(
+        env, logger, broadcast, nonces({ possible_next_nonce: 0 }), memoryBudget(), undefined, undefined, spendable
+      );
+      // A new sender each time: one payment per sender may be in flight.
+      const pay = async () => {
+        const key = makeRandomPrivKey();
+        return wallet.sponsorAndBroadcast({
+          txHex: await sponsoredTxHex(key),
+          sponsorKey,
+          fee: "3000",
+          senderAddress: getAddressFromPrivateKey(key, "testnet"),
+        });
+      };
+
+      // 7000 covers two 3000 fees from one read; the third is refused on the local count, before Hiro shows either.
+      expect(await pay()).toMatchObject({ ok: true });
+      expect(await pay()).toMatchObject({ ok: true });
+      expect(await pay()).toMatchObject({ ok: false, responsible: "sponsor", insufficientFundsPayer: "sponsor" });
+      expect(spendable).toHaveBeenCalledTimes(1);
+      expect(broadcast).toHaveBeenCalledTimes(2);
+
+      // Once the count is stale it is read again, which picks up a refill.
+      spendable.mockResolvedValue(10_000n);
+      vi.setSystemTime(Date.now() + SPENDABLE_REVALIDATE_MS);
+      expect(await pay()).toMatchObject({ ok: true });
+      expect(spendable).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("logs a short wallet once per short stretch, at warn level", async () => {
+    const warn = vi.fn();
+    const quiet: Logger = { ...logger, warn };
+    const spendable = vi.fn(async () => 0n);
+    const wallet = new TestWallet(
+      env, quiet, vi.fn(), nonces({ possible_next_nonce: 0 }), memoryBudget(), undefined, undefined, spendable
+    );
+
+    for (let i = 0; i < 3; i++) {
+      await wallet.sponsorAndBroadcast({ txHex: await sponsoredTxHex(), sponsorKey, fee: "3000", senderAddress });
+    }
+
+    expect(warn.mock.calls.filter(([event]) => event === "sponsor_wallet_short")).toHaveLength(1);
   });
 
   it("adds each successful fee to today's spend and resets on a new day", async () => {
