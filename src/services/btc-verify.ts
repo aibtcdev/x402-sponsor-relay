@@ -51,8 +51,8 @@ export type BtcAddressType = "P2PKH" | "P2SH" | "P2WPKH" | "P2TR" | "unknown";
  * - P2TR: starts with "bc1p" or "tb1p" (Taproot, BIP-322)
  */
 export function detectAddressType(address: string): BtcAddressType {
-  if (address.startsWith("1")) return "P2PKH";
-  if (address.startsWith("3")) return "P2SH";
+  if (address.startsWith("1") || address.startsWith("m") || address.startsWith("n")) return "P2PKH";
+  if (address.startsWith("3") || address.startsWith("2")) return "P2SH";
   if (address.startsWith("bc1q") || address.startsWith("tb1q")) return "P2WPKH";
   if (address.startsWith("bc1p") || address.startsWith("tb1p")) return "P2TR";
   return "unknown";
@@ -224,10 +224,12 @@ function bip137RecoveryId(header: number): number {
 }
 
 /**
- * Detect whether a decoded signature is BIP-137 (65 bytes, header 27-42) or BIP-322.
+ * Detect whether a decoded signature is a 65-byte BIP-137 signature (or malformed 65-byte
+ * compact signature with an out-of-range header byte) vs a witness-serialized BIP-322 signature.
+ * Valid BIP-322 witnesses are 66 bytes for P2TR ([0x01, 0x40, <64B>]) and ~107 bytes for P2WPKH.
  */
 function isBip137Signature(sigBytes: Uint8Array): boolean {
-  return sigBytes.length === 65 && sigBytes[0] >= 27 && sigBytes[0] <= 42;
+  return sigBytes.length === 65;
 }
 
 // ---------------------------------------------------------------------------
@@ -235,28 +237,40 @@ function isBip137Signature(sigBytes: Uint8Array): boolean {
 // ---------------------------------------------------------------------------
 
 /**
- * Verify a BIP-137 signature for legacy (P2PKH / P2SH) Bitcoin addresses.
+ * Verify a BIP-137 signature for Bitcoin addresses.
  *
  * Algorithm:
  * 1. Decode base64 → 65 bytes: [header, r(32), s(32)]
  * 2. Build double-SHA256 of the bitcoin-prefixed message
  * 3. Recover the public key using the recovery ID embedded in header
- * 4. Derive the expected address from the recovered pubkey (type inferred from header; for
- *    P2PKH headers both key encodings are tried, see below)
- * 5. Compare derived address to the provided address
+ * 4. Derive the expected address from the recovered pubkey (type inferred from header; see
+ *    P2PKH encoding and SegWit header 31-34 fallbacks below)
+ * 5. Compare derived address to the provided address, surfacing a descriptive `reason` on failure
  *
  * P2PKH headers name the key encoding: 27-30 uncompressed, 31-34 compressed. The encoding the
- * header names is checked first. Some signers pick the wrong range, so the other encoding's
- * address is accepted as a fallback (`encodingFallback: true`) rather than locking those wallets
- * out. The signature still proves control of the key, so this costs nothing in security.
+ * header names is checked first, and the other P2PKH encoding is accepted as a fallback
+ * (`encodingFallback: true`). For compressed headers 31-34, SegWit derivations (`P2SH-P2WPKH`
+ * and `P2WPKH`) from the recovered compressed key are also accepted (`segwitHeaderFallback: true`),
+ * matching `bitcoinjs-message` (`checkSegwitAlways` / default signing without `segwitType`) and
+ * Electrum-convention signers.
  */
 function verifyBip137(
   address: string,
   message: string,
   signatureBase64: string
-): { verified: boolean; encodingFallback?: boolean } {
+): {
+  verified: boolean;
+  reason?: string;
+  encodingFallback?: boolean;
+  segwitHeaderFallback?: boolean;
+} {
   const sigBytes = new Uint8Array(Buffer.from(signatureBase64, "base64"));
-  if (sigBytes.length !== 65) return { verified: false };
+  if (sigBytes.length !== 65) {
+    return {
+      verified: false,
+      reason: `BIP-137 signature must be 65 bytes, got ${sigBytes.length}`,
+    };
+  }
 
   const header = sigBytes[0];
   const rBytes = sigBytes.slice(1, 33);
@@ -266,7 +280,10 @@ function verifyBip137(
   try {
     recoveryId = bip137RecoveryId(header);
   } catch {
-    return { verified: false };
+    return {
+      verified: false,
+      reason: `invalid BIP-137 header byte ${header} (expected 27-42)`,
+    };
   }
 
   // Compute message hash
@@ -283,37 +300,118 @@ function verifyBip137(
     const s = BigInt("0x" + Buffer.from(sBytes).toString("hex"));
     const sig = new secp256k1.Signature(r, s, recoveryId);
     recoveredPoint = sig.recoverPublicKey(messageHash);
-  } catch {
-    return { verified: false };
+  } catch (err) {
+    return {
+      verified: false,
+      reason: `BIP-137 key recovery failed for header ${header}: ${err instanceof Error ? err.message : "invalid signature"}`,
+    };
   }
   const compressedPubKey = recoveredPoint.toBytes(true);
 
   // Derive address from recovered pubkey, matching the type indicated by header
-  // 27-30: P2PKH uncompressed, 31-34: P2PKH compressed (each accepts the other as a fallback)
+  // 27-30: P2PKH uncompressed, 31-34: P2PKH compressed (each accepts the other P2PKH encoding as
+  //        a fallback; 31-34 also accepts P2SH-P2WPKH and P2WPKH derived from the compressed key)
   // 35-38: P2SH-P2WPKH (wrapped SegWit) → p2sh(p2wpkh(...))
   // 39-42: P2WPKH native SegWit
   try {
     const network = detectBtcNetwork(address);
+    const addressType = detectAddressType(address);
+
     if (header >= 27 && header <= 34) {
       const uncompressedAddr = p2pkh(recoveredPoint.toBytes(false), network).address;
       const compressedAddr = p2pkh(compressedPubKey, network).address;
-      const [named, other] = wantsUncompressed ? [uncompressedAddr, compressedAddr] : [compressedAddr, uncompressedAddr];
+      const [named, other] = wantsUncompressed
+        ? [uncompressedAddr, compressedAddr]
+        : [compressedAddr, uncompressedAddr];
       if (named === address) return { verified: true };
       if (other === address) return { verified: true, encodingFallback: true };
-      return { verified: false };
+
+      if (!wantsUncompressed) {
+        const innerWpkh = p2wpkh(compressedPubKey, network);
+        const p2wpkhAddr = innerWpkh.address;
+        const p2shSegwitAddr = p2sh(innerWpkh, network).address;
+        if (p2wpkhAddr === address || p2shSegwitAddr === address) {
+          return { verified: true, segwitHeaderFallback: true };
+        }
+
+        if (addressType === "P2TR") {
+          return {
+            verified: false,
+            reason: `header ${header} (P2PKH compressed) derived ${compressedAddr}, expected ${address} (P2TR requires BIP-322 Schnorr signature)`,
+          };
+        }
+        if (addressType === "P2WPKH") {
+          return {
+            verified: false,
+            reason: `header ${header} (P2PKH compressed) derived ${p2wpkhAddr} (P2WPKH) and ${compressedAddr} (P2PKH), expected ${address}`,
+          };
+        }
+        if (addressType === "P2SH") {
+          return {
+            verified: false,
+            reason: `header ${header} (P2PKH compressed) derived ${p2shSegwitAddr} (P2SH-P2WPKH) and ${compressedAddr} (P2PKH), expected ${address}`,
+          };
+        }
+        return {
+          verified: false,
+          reason: `header ${header} (P2PKH compressed) derived ${compressedAddr}, expected ${address}`,
+        };
+      }
+
+      if (addressType === "P2WPKH") {
+        return {
+          verified: false,
+          reason: `header ${header} (P2PKH uncompressed) derived ${uncompressedAddr}, expected ${address} (SegWit requires compressed BIP-137 headers 31-34 / 39-42 or BIP-322)`,
+        };
+      }
+      if (addressType === "P2SH") {
+        return {
+          verified: false,
+          reason: `header ${header} (P2PKH uncompressed) derived ${uncompressedAddr}, expected ${address} (P2SH-P2WPKH requires compressed BIP-137 headers 31-38)`,
+        };
+      }
+      if (addressType === "P2TR") {
+        return {
+          verified: false,
+          reason: `header ${header} (P2PKH uncompressed) derived ${uncompressedAddr}, expected ${address} (P2TR requires BIP-322 Schnorr signature)`,
+        };
+      }
+      return {
+        verified: false,
+        reason: `header ${header} (P2PKH uncompressed) derived ${uncompressedAddr}, expected ${address}`,
+      };
     }
-    let derivedAddress: string | undefined;
+
     if (header >= 35 && header <= 38) {
       // P2SH-P2WPKH (wrapped SegWit)
       const inner = p2wpkh(compressedPubKey, network);
-      derivedAddress = p2sh(inner, network).address;
-    } else if (header >= 39 && header <= 42) {
-      // P2WPKH (native SegWit)
-      derivedAddress = p2wpkh(compressedPubKey, network).address;
+      const derivedAddress = p2sh(inner, network).address;
+      if (derivedAddress === address) return { verified: true };
+      return {
+        verified: false,
+        reason: `header ${header} (P2SH-P2WPKH) derived ${derivedAddress}, expected ${address}`,
+      };
     }
-    return { verified: derivedAddress === address };
-  } catch {
-    return { verified: false };
+
+    if (header >= 39 && header <= 42) {
+      // P2WPKH (native SegWit)
+      const derivedAddress = p2wpkh(compressedPubKey, network).address;
+      if (derivedAddress === address) return { verified: true };
+      return {
+        verified: false,
+        reason: `header ${header} (P2WPKH) derived ${derivedAddress}, expected ${address}`,
+      };
+    }
+
+    return {
+      verified: false,
+      reason: `invalid BIP-137 header byte ${header} (expected 27-42)`,
+    };
+  } catch (err) {
+    return {
+      verified: false,
+      reason: `BIP-137 address derivation failed: ${err instanceof Error ? err.message : "unknown error"}`,
+    };
   }
 }
 
@@ -645,14 +743,16 @@ export class BtcVerifyService {
     timestamp?: string,
     addressType?: BtcAddressType
   ): BtcVerifyResult {
-    const { verified, reason, usedLegacy, encodingFallback } =
+    const { verified, reason, usedLegacy, encodingFallback, segwitHeaderFallback } =
       this.verifySignatureWithReason(btcAddress, message, signature);
 
     if (!verified) {
       this.logger.warn(`${path} signature verification failed`, { btcAddress, message, addressType, reason });
       return {
         valid: false,
-        error: `Invalid signature for ${path} message`,
+        error: reason
+          ? `Invalid signature for ${path} message: ${reason}`
+          : `Invalid signature for ${path} message`,
         code: "INVALID_SIGNATURE",
       };
     }
@@ -660,6 +760,14 @@ export class BtcVerifyService {
     if (encodingFallback) {
       // Info, not warn: some long-standing wallets always sign this way.
       this.logger.info("BIP-137 P2PKH header names the other key encoding than the address uses (non-standard signer)", {
+        btcAddress,
+        addressType,
+      });
+    }
+
+    if (segwitHeaderFallback) {
+      // Info, not warn: bitcoinjs-message (without segwitType) and Electrum-style signers emit 31-34 for SegWit.
+      this.logger.info("BIP-137 compressed P2PKH header (31-34) accepted for SegWit address (non-standard signer)", {
         btcAddress,
         addressType,
       });
@@ -739,12 +847,18 @@ export class BtcVerifyService {
     address: string,
     message: string,
     signature: string
-  ): { verified: boolean; reason?: string; usedLegacy?: boolean; encodingFallback?: boolean } {
+  ): {
+    verified: boolean;
+    reason?: string;
+    usedLegacy?: boolean;
+    encodingFallback?: boolean;
+    segwitHeaderFallback?: boolean;
+  } {
     try {
       const sigBytes = new Uint8Array(Buffer.from(signature, "base64"));
 
       if (isBip137Signature(sigBytes)) {
-        // BIP-137 path: P2PKH (1...) and P2SH-P2WPKH (3...)
+        // BIP-137 path: 65-byte compact signatures (P2PKH, P2SH-P2WPKH, and P2WPKH)
         return verifyBip137(address, message, signature);
       } else {
         // BIP-322 path: P2WPKH (bc1q...) and P2TR (bc1p...)
