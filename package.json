@@ -46,6 +46,6 @@
     "@stacks/transactions": "^7.7.0",
     "@stacks/wallet-sdk": "^7.7.0",
     "chanfana": "^3.6.0",
-    "hono": "^4.13.18"
+    "hono": "^4.13.26"
   }
 }
